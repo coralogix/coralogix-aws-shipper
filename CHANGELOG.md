@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 🔐 Security 🔐
+
+- Update `rustix` to 1.1.6 (RUSTSEC-2026-0486) and `serde_json` to 1.0.157
+  (RUSTSEC-2026-0659, -0649, -0650).
+
 ### GovCloud
 
 - **GovCloud ships the same build as commercial, on the AWS-LC FIPS v4 module.** NIST
@@ -10,9 +15,9 @@
   with FIPS mode on, and now also gets the rustls fixes the v3 build could not take
   (RUSTSEC-2026-0285, -0346, -0348, -0349).
 - **`template-govcloud.yaml` loads the shipper from the GovCloud distribution buckets
-  and deploys 1.5.2.** The default code bucket for the shipper and its custom resource
+  and deploys 1.5.3.** The default code bucket for the shipper and its custom resource
   is now `coralogix-public-artifacts-<region>`, which holds every release from 1.4.23
-  on, and the default release moves from 1.5.0 to 1.5.2. An existing stack changes
+  on, and the default release moves from 1.5.0 to 1.5.3. An existing stack changes
   only when it's updated with this template. Stacks that set `LambdaCodeBucket`,
   `CustomResourceCodeBucket`, `LambdaCodeKey` or `CustomResourceCodeKey` may need
   changes; see "Moving to the distribution buckets" in the README.
