@@ -4,7 +4,8 @@
 
 ### 💡 Enhancements 💡
 
-- Tag REST log batches from `/aws/rds/` CloudWatch log groups for Database Monitoring routing.
+- Tag REST log batches from `/aws/rds/` CloudWatch log groups for Database Monitoring routing,
+  including CloudWatch subscriptions delivered through Kinesis.
 
 ## v1.5.3 / 2026-12-09
 
