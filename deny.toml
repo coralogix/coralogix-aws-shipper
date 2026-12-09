@@ -68,4 +68,5 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
   "ssh://git@github.com/coralogix/coralogix-sdk-rust",
+  "https://github.com/coralogix/protofetch.git",
 ]
