@@ -1,18 +1,18 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cx_sdk_rest_logs::{
     auth::{ApiKey, AuthData},
     config::{BackoffConfig, LogExporterConfig},
     model::{LogSinglesEntry, LogSinglesRequest, Severity},
-    LogExporterObj, RestLogExporter,
+    LogExporterExt, RestLogExporter,
 };
 
 use super::{LogExportError, LogExporter};
 use crate::logs::model::{LogSeverity, ProcessedLog};
 
 pub struct CoralogixRestExporter {
-    exporter: Arc<dyn LogExporterObj + Send + Sync>,
+    exporter: RestLogExporter,
     auth_data: AuthData,
 }
 
@@ -43,7 +43,7 @@ impl CoralogixRestExporter {
             .map_err(|error| LogExportError::RestInitialization(Box::new(error)))?;
 
         Ok(Self {
-            exporter: Arc::new(exporter),
+            exporter,
             auth_data: AuthData::from(&api_key),
         })
     }
@@ -81,7 +81,7 @@ impl LogExporter for CoralogixRestExporter {
                 .collect(),
         };
         self.exporter
-            .export_singles_jsons(request, &self.auth_data)
+            .export_singles(request, &self.auth_data)
             .await?;
         Ok(())
     }
