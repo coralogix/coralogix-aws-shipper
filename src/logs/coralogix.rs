@@ -1101,7 +1101,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_record_rest_export_tags_only_rds_log_group_batches() {
+    async fn kinesis_rest_export_tags_only_rds_log_group_batches() {
+        use aws_lambda_events::kinesis::KinesisEventRecord;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1119,40 +1120,53 @@ mod tests {
         };
         let exporter = crate::logs::exporter::build_exporter(&config).unwrap();
 
-        let log_with_group = |log: &str, group: Option<&str>| {
-            let mctx = process::MetadataContext::new();
-            if let Some(group) = group {
-                mctx.insert("cw.log.group".to_string(), Some(group.to_string()));
-            }
-            LogWithMeta {
-                log: log.to_string(),
-                mctx,
-            }
+        let kinesis_record = |data: Vec<u8>| {
+            let mut record = KinesisEventRecord::default();
+            record.kinesis.data.0 = data;
+            record
         };
-        let logs = vec![
-            log_with_group("rds log", Some("/aws/rds/instance/example/postgresql")),
-            log_with_group("lambda log", Some("/aws/lambda/example")),
-            log_with_group("raw kinesis log", None),
+        let cloudwatch_record = |log_group: &str, message: &str| {
+            kinesis_record(
+                serde_json::to_vec(&serde_json::json!({
+                    "owner": "123456789012",
+                    "logGroup": log_group,
+                    "logStream": "stream",
+                    "subscriptionFilters": [],
+                    "messageType": "DATA_MESSAGE",
+                    "logEvents": [{"id": "1", "timestamp": 0, "message": message}]
+                }))
+                .unwrap(),
+            )
+        };
+        let records = vec![
+            cloudwatch_record("/aws/rds/instance/example/postgresql", "rds log"),
+            kinesis_record(b"raw kinesis log".to_vec()),
+            cloudwatch_record("/aws/lambda/example", "lambda log"),
         ];
 
-        process_batches_with_meta(
-            logs,
-            "app",
-            "sub",
-            &config,
+        process::kinesis_logs(
+            &process::MetadataContext::new(),
+            records,
             exporter,
+            &config,
             &aws_config::SdkConfig::builder().build(),
         )
         .await
         .unwrap();
 
         let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
         let (tagged, untagged): (Vec<_>, Vec<_>) = requests.iter().partition(|request| {
-            request.headers.get("cx-source-integration-type")
-                == Some(&http::HeaderValue::from_static("infra-monitoring-db"))
-                && request.headers.get("cx-entity-type")
-                    == Some(&http::HeaderValue::from_static("logs"))
+            let source = request.headers.get("cx-source-integration-type");
+            let entity = request.headers.get("cx-entity-type");
+            assert!(
+                (source.is_none() && entity.is_none())
+                    || (source == Some(&http::HeaderValue::from_static("infra-monitoring-db"))
+                        && entity == Some(&http::HeaderValue::from_static("logs")))
+            );
+            source.is_some()
         });
+        assert_eq!(tagged.len(), 1);
         let body = |request: &&wiremock::Request| {
             let mut body = String::new();
             std::io::Read::read_to_string(

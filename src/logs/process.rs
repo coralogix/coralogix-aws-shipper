@@ -486,14 +486,15 @@ pub async fn kinesis_logs(
     let mut all_logs_with_meta: Vec<coralogix::LogWithMeta> = Vec::new();
 
     for record in records {
-        // Populate per-record Kinesis metadata into the shared context.
-        mctx.insert("kinesis.event.id".to_string(), record.event_id.clone());
-        mctx.insert("kinesis.event.name".to_string(), record.event_name.clone());
-        mctx.insert(
+        // Start from invocation metadata so raw records never inherit CloudWatch metadata.
+        let record_mctx = mctx.snapshot();
+        record_mctx.insert("kinesis.event.id".to_string(), record.event_id.clone());
+        record_mctx.insert("kinesis.event.name".to_string(), record.event_name.clone());
+        record_mctx.insert(
             "kinesis.event.source".to_string(),
             record.event_source.clone(),
         );
-        mctx.insert(
+        record_mctx.insert(
             "kinesis.event.source_arn".to_string(),
             record.event_source_arn.clone(),
         );
@@ -522,11 +523,10 @@ pub async fn kinesis_logs(
         };
 
         // Try to parse as CloudWatch logs format, otherwise treat as raw log.
-        // process_cloudwatch_logs may insert additional metadata (cw.log.group, etc.) into mctx.
         let record_logs = match serde_json::from_str(&decoded_data) {
             Ok(cw_logs) => {
                 process_cloudwatch_logs(
-                    mctx,
+                    &record_mctx,
                     cw_logs,
                     config.sampling,
                     &config.blocking_pattern,
@@ -548,11 +548,6 @@ pub async fn kinesis_logs(
             continue;
         }
 
-        // Snapshot mctx AFTER all per-record metadata has been written (including any CW metadata
-        // set by process_cloudwatch_logs above). Each log from this record gets this snapshot so
-        // dynamic APP_NAME/SUB_NAME templates and add_metadata enrichment resolve correctly.
-        let record_snapshot = mctx.snapshot();
-
         // The default transform runs per-record so expanded logs inherit this
         // record's context. Post-metadata mode defers transformation until the
         // metadata-aware conversion step.
@@ -572,7 +567,7 @@ pub async fn kinesis_logs(
             if !log.trim().is_empty() {
                 all_logs_with_meta.push(coralogix::LogWithMeta {
                     log,
-                    mctx: record_snapshot.snapshot(),
+                    mctx: record_mctx.clone(),
                 });
             }
         }
