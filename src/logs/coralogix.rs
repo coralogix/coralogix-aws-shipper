@@ -56,7 +56,21 @@ pub async fn process_batches_with_meta(
     }
 
     let number_of_logs = logs_with_meta.len();
-    let batches = into_batches_with_meta_of_estimated_size(logs_with_meta, config);
+    // Kinesis records can carry CloudWatch subscription data from RDS log groups.
+    // Keep RDS and non-RDS logs in separate batches so each export call can be
+    // tagged for Database Monitoring as a whole.
+    let (rds_logs, other_logs): (Vec<LogWithMeta>, Vec<LogWithMeta>) = logs_with_meta
+        .into_iter()
+        .partition(|lm| is_rds_log_group(&lm.mctx));
+    let batches: Vec<(bool, Vec<LogWithMeta>)> = [(true, rds_logs), (false, other_logs)]
+        .into_iter()
+        .filter(|(_, logs)| !logs.is_empty())
+        .flat_map(|(is_rds, logs)| {
+            into_batches_with_meta_of_estimated_size(logs, config)
+                .into_iter()
+                .map(move |batch| (is_rds, batch))
+        })
+        .collect();
 
     info!(
         "Will send {} logs in {} batches with per-record metadata. (On average {} logs per batch)",
@@ -84,7 +98,7 @@ pub async fn process_batches_with_meta(
     // Stream lazily per batch (convert + transform + send as each item is
     // polled) so memory stays bounded to the in-flight batches.
     let results = futures::stream::iter(batches)
-        .map(move |batch| {
+        .map(move |(is_rds, batch)| {
             let config = std::sync::Arc::clone(&config);
             let aws_config = aws_config.clone();
             let configured_app_name = configured_app_name.clone();
@@ -121,7 +135,7 @@ pub async fn process_batches_with_meta(
                 send_transformed_batch(
                     exporter,
                     transformed,
-                    false,
+                    is_rds,
                     post_metadata_rebatch_for_rest,
                     batches_max_size,
                     send_permits,
@@ -177,6 +191,13 @@ fn into_batches_by_estimated_size_limit<T>(
     batches
 }
 
+/// `cw.log.group` is written by `process_cloudwatch_logs` for the record being
+/// processed, so it identifies the source log group of the logs batched with it.
+fn is_rds_log_group(mctx: &process::MetadataContext) -> bool {
+    mctx.get("cw.log.group")
+        .is_some_and(|group| group.starts_with("/aws/rds/"))
+}
+
 fn into_batches_with_meta_of_estimated_size(
     logs: Vec<LogWithMeta>,
     config: &Config,
@@ -228,10 +249,7 @@ pub async fn process_batches(
     }
 
     let batches = into_batches_of_estimated_size(logs, config);
-    let is_rds = config.integration_type == IntegrationType::CloudWatch
-        && mctx
-            .get("cw.log.group")
-            .is_some_and(|group| group.starts_with("/aws/rds/"));
+    let is_rds = config.integration_type == IntegrationType::CloudWatch && is_rds_log_group(mctx);
 
     info!(
         "Will send {} logs in {} batches. (On average {} logs per batch)",
@@ -1080,6 +1098,78 @@ mod tests {
                 is_rds.then_some(&http::HeaderValue::from_static("logs")),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn per_record_rest_export_tags_only_rds_log_group_batches() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/logs/v1/singles"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut config = test_config();
+        config.integration_type = IntegrationType::Kinesis;
+        config.export = LogExportConfig::CoralogixRest {
+            endpoint: server.uri(),
+            api_key: "test".into(),
+        };
+        let exporter = crate::logs::exporter::build_exporter(&config).unwrap();
+
+        let log_with_group = |log: &str, group: Option<&str>| {
+            let mctx = process::MetadataContext::new();
+            if let Some(group) = group {
+                mctx.insert("cw.log.group".to_string(), Some(group.to_string()));
+            }
+            LogWithMeta {
+                log: log.to_string(),
+                mctx,
+            }
+        };
+        let logs = vec![
+            log_with_group("rds log", Some("/aws/rds/instance/example/postgresql")),
+            log_with_group("lambda log", Some("/aws/lambda/example")),
+            log_with_group("raw kinesis log", None),
+        ];
+
+        process_batches_with_meta(
+            logs,
+            "app",
+            "sub",
+            &config,
+            exporter,
+            &aws_config::SdkConfig::builder().build(),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let (tagged, untagged): (Vec<_>, Vec<_>) = requests.iter().partition(|request| {
+            request.headers.get("cx-source-integration-type")
+                == Some(&http::HeaderValue::from_static("infra-monitoring-db"))
+                && request.headers.get("cx-entity-type")
+                    == Some(&http::HeaderValue::from_static("logs"))
+        });
+        let body = |request: &&wiremock::Request| {
+            let mut body = String::new();
+            std::io::Read::read_to_string(
+                &mut flate2::read::GzDecoder::new(request.body.as_slice()),
+                &mut body,
+            )
+            .unwrap();
+            body
+        };
+        let tagged: String = tagged.iter().map(body).collect();
+        let untagged: String = untagged.iter().map(body).collect();
+        assert!(tagged.contains("rds log"));
+        assert!(!tagged.contains("lambda log"));
+        assert!(!tagged.contains("raw kinesis log"));
+        assert!(untagged.contains("lambda log"));
+        assert!(untagged.contains("raw kinesis log"));
+        assert!(!untagged.contains("rds log"));
     }
 
     fn starlark_config(add_metadata: &str, after_metadata: bool, script: &str) -> Config {
