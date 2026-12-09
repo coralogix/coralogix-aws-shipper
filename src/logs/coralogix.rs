@@ -56,21 +56,7 @@ pub async fn process_batches_with_meta(
     }
 
     let number_of_logs = logs_with_meta.len();
-    // Kinesis records can carry CloudWatch subscription data from RDS log groups.
-    // Keep RDS and non-RDS logs in separate batches so each export call can be
-    // tagged for Database Monitoring as a whole.
-    let (rds_logs, other_logs): (Vec<LogWithMeta>, Vec<LogWithMeta>) = logs_with_meta
-        .into_iter()
-        .partition(|lm| is_rds_log_group(&lm.mctx));
-    let batches: Vec<(bool, Vec<LogWithMeta>)> = [(true, rds_logs), (false, other_logs)]
-        .into_iter()
-        .filter(|(_, logs)| !logs.is_empty())
-        .flat_map(|(is_rds, logs)| {
-            into_batches_with_meta_of_estimated_size(logs, config)
-                .into_iter()
-                .map(move |batch| (is_rds, batch))
-        })
-        .collect();
+    let batches = per_record_batches(logs_with_meta, config);
 
     info!(
         "Will send {} logs in {} batches with per-record metadata. (On average {} logs per batch)",
@@ -198,11 +184,35 @@ fn is_rds_log_group(mctx: &process::MetadataContext) -> bool {
         .is_some_and(|group| group.starts_with("/aws/rds/"))
 }
 
-fn into_batches_with_meta_of_estimated_size(
-    logs: Vec<LogWithMeta>,
-    config: &Config,
-) -> Vec<Vec<LogWithMeta>> {
-    into_batches_by_estimated_size(logs, config, |log| log.log.len())
+fn per_record_batches(logs: Vec<LogWithMeta>, config: &Config) -> Vec<(bool, Vec<LogWithMeta>)> {
+    let size_batches =
+        |logs| into_batches_by_estimated_size(logs, config, |log: &LogWithMeta| log.log.len());
+    if !matches!(
+        config.export,
+        crate::logs::config::LogExportConfig::CoralogixRest { .. }
+    ) {
+        // OTLP only needs to know whether to warn about RDS routing.
+        return size_batches(logs)
+            .into_iter()
+            .map(|batch| {
+                let has_rds = batch.iter().any(|log| is_rds_log_group(&log.mctx));
+                (has_rds, batch)
+            })
+            .collect();
+    }
+
+    // REST routing headers apply to the entire request.
+    let (rds, other) = logs
+        .into_iter()
+        .partition(|log| is_rds_log_group(&log.mctx));
+    [(true, rds), (false, other)]
+        .into_iter()
+        .flat_map(|(is_rds, logs)| {
+            size_batches(logs)
+                .into_iter()
+                .map(move |batch| (is_rds, batch))
+        })
+        .collect()
 }
 
 pub async fn process_batches(
@@ -1098,6 +1108,38 @@ mod tests {
                 is_rds.then_some(&http::HeaderValue::from_static("logs")),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mixed_kinesis_records_stay_in_one_otlp_batch() {
+        let mut config = test_config();
+        config.integration_type = IntegrationType::Kinesis;
+        config.export = LogExportConfig::CollectorOtlpGrpc {
+            endpoint: "http://collector:4317".into(),
+            headers: Default::default(),
+        };
+        let logs = [
+            "/aws/lambda/example",
+            "/aws/rds/instance/example/postgresql",
+        ]
+        .map(|group| LogWithMeta {
+            log: group.to_string(),
+            mctx: metadata_context([("cw.log.group", group)]),
+        })
+        .into();
+        let exporter = Arc::new(RecordingExporter::default());
+        process_batches_with_meta(
+            logs,
+            "app",
+            "sub",
+            &config,
+            exporter.clone(),
+            &aws_config::SdkConfig::builder().build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exporter.batch_sizes(), [2]);
+        assert_eq!(exporter.take_logs()[0].body, "/aws/lambda/example");
     }
 
     #[tokio::test]
