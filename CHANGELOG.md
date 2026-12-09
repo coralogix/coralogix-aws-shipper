@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### 💡 Enhancements 💡
+
+- Tag REST log batches from `/aws/rds/` CloudWatch log groups for Database Monitoring routing.
+
 ## v1.5.3 / 2026-12-09
 
 ### 🔐 Security 🔐

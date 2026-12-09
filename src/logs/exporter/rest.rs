@@ -63,6 +63,20 @@ fn rest_severity(severity: LogSeverity) -> Severity {
 #[async_trait]
 impl LogExporter for CoralogixRestExporter {
     async fn export(&self, logs: Vec<ProcessedLog>) -> Result<(), LogExportError> {
+        self.export_with_rds_headers(logs, false).await
+    }
+
+    async fn export_rds(&self, logs: Vec<ProcessedLog>) -> Result<(), LogExportError> {
+        self.export_with_rds_headers(logs, true).await
+    }
+}
+
+impl CoralogixRestExporter {
+    async fn export_with_rds_headers(
+        &self,
+        logs: Vec<ProcessedLog>,
+        is_rds: bool,
+    ) -> Result<(), LogExportError> {
         let request = LogSinglesRequest {
             entries: logs
                 .into_iter()
@@ -81,7 +95,12 @@ impl LogExporter for CoralogixRestExporter {
                 .collect(),
         };
         self.exporter
-            .export_singles(request, &self.auth_data)
+            .export_singles_with_source_integration(
+                request,
+                &self.auth_data,
+                is_rds.then_some("infra-monitoring-db"),
+                is_rds.then_some("logs"),
+            )
             .await?;
         Ok(())
     }

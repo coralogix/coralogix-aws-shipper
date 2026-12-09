@@ -121,6 +121,7 @@ pub async fn process_batches_with_meta(
                 send_transformed_batch(
                     exporter,
                     transformed,
+                    false,
                     post_metadata_rebatch_for_rest,
                     batches_max_size,
                     send_permits,
@@ -227,6 +228,10 @@ pub async fn process_batches(
     }
 
     let batches = into_batches_of_estimated_size(logs, config);
+    let is_rds = config.integration_type == IntegrationType::CloudWatch
+        && mctx
+            .get("cw.log.group")
+            .is_some_and(|group| group.starts_with("/aws/rds/"));
 
     info!(
         "Will send {} logs in {} batches. (On average {} logs per batch)",
@@ -296,6 +301,7 @@ pub async fn process_batches(
                 send_transformed_batch(
                     exporter,
                     transformed,
+                    is_rds,
                     post_metadata_rebatch_for_rest,
                     batches_max_size,
                     send_permits,
@@ -411,6 +417,7 @@ async fn send_transformed_logs(
     send_transformed_batch(
         exporter,
         logs,
+        false,
         config.post_metadata_rebatch_for_rest(),
         config.batches_max_size,
         send_permits,
@@ -423,6 +430,7 @@ async fn send_transformed_logs(
 async fn send_transformed_batch(
     exporter: DynLogExporter,
     logs: Vec<ProcessedLog>,
+    is_rds: bool,
     rebatch_for_rest: bool,
     batches_max_size: usize,
     send_permits: std::sync::Arc<tokio::sync::Semaphore>,
@@ -441,7 +449,7 @@ async fn send_transformed_batch(
                 .acquire_owned()
                 .await
                 .map_err(|_| Error::from("send permit semaphore closed".to_string()))?;
-            send_logs(exporter, batch).await
+            send_logs(exporter, batch, is_rds).await
         }
     };
 
@@ -875,10 +883,18 @@ fn convert_to_processed_log(
     }
 }
 
-async fn send_logs(exporter: DynLogExporter, logs: Vec<ProcessedLog>) -> Result<(), Error> {
+async fn send_logs(
+    exporter: DynLogExporter,
+    logs: Vec<ProcessedLog>,
+    is_rds: bool,
+) -> Result<(), Error> {
     let number_of_logs = logs.len();
     let start_time = Instant::now();
-    exporter.export(logs).await?;
+    if is_rds {
+        exporter.export_rds(logs).await?;
+    } else {
+        exporter.export(logs).await?;
+    }
     tracing::info!(
         "Delivered {} log records in {}ms.",
         number_of_logs,
@@ -996,6 +1012,73 @@ mod tests {
             enable_log_group_tags: false,
             log_group_tags_cache_ttl_seconds: 300,
             disable_log_severity_detection: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cloudwatch_rest_export_adds_rds_headers_only_for_rds_log_groups() {
+        use aws_lambda_events::cloudwatch_logs::LogEntry;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/logs/v1/singles"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let mut config = test_config();
+        config.integration_type = IntegrationType::CloudWatch;
+        config.export = LogExportConfig::CoralogixRest {
+            endpoint: server.uri(),
+            api_key: "test".into(),
+        };
+        let exporter = crate::logs::exporter::build_exporter(&config).unwrap();
+        let aws_config = aws_config::SdkConfig::builder().build();
+        let logs_client = aws_sdk_cloudwatchlogs::Client::from_conf(
+            aws_sdk_cloudwatchlogs::Config::builder()
+                .behavior_version(aws_config::BehaviorVersion::latest())
+                .http_client(aws_smithy_http_client::test_util::StaticReplayClient::new(
+                    vec![],
+                ))
+                .build(),
+        );
+
+        for log_group in [
+            "/aws/rds/instance/example/postgresql",
+            "/aws/lambda/example",
+            "/aws/rds/cluster/example/postgresql",
+            "/aws/rds-like/example",
+        ] {
+            let mut entry = LogEntry::default();
+            entry.message = "example log".to_string();
+            let mut event = AwsLogs::default();
+            event.data.log_group = log_group.to_string();
+            event.data.message_type = "DATA_MESSAGE".to_string();
+            event.data.log_events.push(entry);
+            process::cloudwatch_logs(
+                &process::MetadataContext::new(),
+                event,
+                exporter.clone(),
+                &config,
+                &logs_client,
+                &aws_config,
+            )
+            .await
+            .unwrap();
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        for (request, is_rds) in requests.iter().zip([true, false, true, false]) {
+            assert_eq!(
+                request.headers.get("cx-source-integration-type"),
+                is_rds.then_some(&http::HeaderValue::from_static("infra-monitoring-db")),
+            );
+            assert_eq!(
+                request.headers.get("cx-entity-type"),
+                is_rds.then_some(&http::HeaderValue::from_static("logs")),
+            );
         }
     }
 

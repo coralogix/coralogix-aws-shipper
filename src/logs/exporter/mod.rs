@@ -100,6 +100,10 @@ pub enum LogExportError {
 #[async_trait]
 pub trait LogExporter: Send + Sync {
     async fn export(&self, logs: Vec<ProcessedLog>) -> Result<(), LogExportError>;
+
+    async fn export_rds(&self, logs: Vec<ProcessedLog>) -> Result<(), LogExportError> {
+        self.export(logs).await
+    }
 }
 
 pub type DynLogExporter = Arc<dyn LogExporter>;
