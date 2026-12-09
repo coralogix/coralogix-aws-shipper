@@ -1647,13 +1647,13 @@ dependencies = [
 [[package]]
 name = "cx_sdk_core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/coralogix/coralogix-sdk-rust?rev=52aee3bf014ce18b2ac25771ecefbfd25e73bb11#52aee3bf014ce18b2ac25771ecefbfd25e73bb11"
+source = "git+ssh://git@github.com/coralogix/coralogix-sdk-rust?rev=3b203ec203340b1d05fd5c8af8c2018fcb34248d#3b203ec203340b1d05fd5c8af8c2018fcb34248d"
 dependencies = [
  "anyhow",
- "async-trait",
  "auto_impl",
  "backoff",
  "bytes",
+ "dynosaur",
  "futures-util",
  "http 1.5.0",
  "humantime-serde",
@@ -1668,14 +1668,14 @@ dependencies = [
 [[package]]
 name = "cx_sdk_otlp"
 version = "0.1.0"
-source = "git+ssh://git@github.com/coralogix/coralogix-sdk-rust?rev=52aee3bf014ce18b2ac25771ecefbfd25e73bb11#52aee3bf014ce18b2ac25771ecefbfd25e73bb11"
+source = "git+ssh://git@github.com/coralogix/coralogix-sdk-rust?rev=3b203ec203340b1d05fd5c8af8c2018fcb34248d#3b203ec203340b1d05fd5c8af8c2018fcb34248d"
 dependencies = [
  "anyhow",
- "async-trait",
  "auto_impl",
  "backoff",
  "cx_sdk_core",
  "derive_more 2.1.1",
+ "dynosaur",
  "http 1.5.0",
  "http-body",
  "humantime-serde",
@@ -1692,14 +1692,14 @@ dependencies = [
 [[package]]
 name = "cx_sdk_rest_logs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/coralogix/coralogix-sdk-rust?rev=52aee3bf014ce18b2ac25771ecefbfd25e73bb11#52aee3bf014ce18b2ac25771ecefbfd25e73bb11"
+source = "git+ssh://git@github.com/coralogix/coralogix-sdk-rust?rev=3b203ec203340b1d05fd5c8af8c2018fcb34248d#3b203ec203340b1d05fd5c8af8c2018fcb34248d"
 dependencies = [
  "anyhow",
- "async-trait",
  "auto_impl",
  "backoff",
  "cx_sdk_core",
  "derive_more 2.1.1",
+ "dynosaur",
  "flate2",
  "futures-util",
  "http 1.5.0",
@@ -2006,6 +2006,26 @@ name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
+
+[[package]]
+name = "dynosaur"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdb33e6854ea615b65faf9c40d4ea9c4de9e9fa5d6772ad6ce57950a6da3957d"
+dependencies = [
+ "dynosaur_derive",
+]
+
+[[package]]
+name = "dynosaur_derive"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ac0893f103ae7bf50181323d748d505f27b6255777c28b502030bdaf8749f4c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "ecdsa"
@@ -4035,7 +4055,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -4056,7 +4076,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5345,7 +5365,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5670,6 +5690,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -6458,3 +6479,31 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
