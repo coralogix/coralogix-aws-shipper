@@ -212,6 +212,17 @@ impl OtlpGrpcExporter {
 
 #[async_trait]
 impl LogExporter for OtlpGrpcExporter {
+    async fn export_rds(&self, logs: Vec<ProcessedLog>) -> Result<(), LogExportError> {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            tracing::warn!(
+                "RDS logs are exported over OTLP/gRPC without Database Monitoring routing; \
+                 use the REST destination to route them to Database Monitoring"
+            );
+        });
+        self.export(logs).await
+    }
+
     async fn export(&self, logs: Vec<ProcessedLog>) -> Result<(), LogExportError> {
         if logs.is_empty() {
             return Ok(());
