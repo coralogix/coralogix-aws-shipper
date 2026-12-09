@@ -7,6 +7,13 @@
 - Update `rustix` to 1.1.6 (RUSTSEC-2026-0486) and `serde_json` to 1.0.157
   (RUSTSEC-2026-0659, -0649, -0650).
 
+### Metrics
+
+- **New optional `METRICS_FAIL_ON_SEND_ERROR` env var (default `false`).**
+  When `true`, metrics mode fails the invocation when Coralogix answers with a non-2xx
+  status, so Firehose retries the batch and finally writes it to the S3
+  `processing-failed` prefix. Default keeps today's behaviour: the status is only logged.
+
 ### GovCloud
 
 - **GovCloud ships the same build as commercial, on the AWS-LC FIPS v4 module.** NIST
