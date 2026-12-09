@@ -56,7 +56,7 @@ pub async fn process_batches_with_meta(
     }
 
     let number_of_logs = logs_with_meta.len();
-    let batches = into_batches_with_meta_of_estimated_size(logs_with_meta, config);
+    let batches = per_record_batches(logs_with_meta, config);
 
     info!(
         "Will send {} logs in {} batches with per-record metadata. (On average {} logs per batch)",
@@ -84,7 +84,7 @@ pub async fn process_batches_with_meta(
     // Stream lazily per batch (convert + transform + send as each item is
     // polled) so memory stays bounded to the in-flight batches.
     let results = futures::stream::iter(batches)
-        .map(move |batch| {
+        .map(move |(is_rds, batch)| {
             let config = std::sync::Arc::clone(&config);
             let aws_config = aws_config.clone();
             let configured_app_name = configured_app_name.clone();
@@ -121,6 +121,7 @@ pub async fn process_batches_with_meta(
                 send_transformed_batch(
                     exporter,
                     transformed,
+                    is_rds,
                     post_metadata_rebatch_for_rest,
                     batches_max_size,
                     send_permits,
@@ -176,11 +177,42 @@ fn into_batches_by_estimated_size_limit<T>(
     batches
 }
 
-fn into_batches_with_meta_of_estimated_size(
-    logs: Vec<LogWithMeta>,
-    config: &Config,
-) -> Vec<Vec<LogWithMeta>> {
-    into_batches_by_estimated_size(logs, config, |log| log.log.len())
+/// `cw.log.group` is written by `process_cloudwatch_logs` for the record being
+/// processed, so it identifies the source log group of the logs batched with it.
+fn is_rds_log_group(mctx: &process::MetadataContext) -> bool {
+    mctx.get("cw.log.group")
+        .is_some_and(|group| group.starts_with("/aws/rds/"))
+}
+
+fn per_record_batches(logs: Vec<LogWithMeta>, config: &Config) -> Vec<(bool, Vec<LogWithMeta>)> {
+    let size_batches =
+        |logs| into_batches_by_estimated_size(logs, config, |log: &LogWithMeta| log.log.len());
+    if !matches!(
+        config.export,
+        crate::logs::config::LogExportConfig::CoralogixRest { .. }
+    ) {
+        // OTLP only needs to know whether to warn about RDS routing.
+        return size_batches(logs)
+            .into_iter()
+            .map(|batch| {
+                let has_rds = batch.iter().any(|log| is_rds_log_group(&log.mctx));
+                (has_rds, batch)
+            })
+            .collect();
+    }
+
+    // REST routing headers apply to the entire request.
+    let (rds, other) = logs
+        .into_iter()
+        .partition(|log| is_rds_log_group(&log.mctx));
+    [(true, rds), (false, other)]
+        .into_iter()
+        .flat_map(|(is_rds, logs)| {
+            size_batches(logs)
+                .into_iter()
+                .map(move |batch| (is_rds, batch))
+        })
+        .collect()
 }
 
 pub async fn process_batches(
@@ -227,6 +259,7 @@ pub async fn process_batches(
     }
 
     let batches = into_batches_of_estimated_size(logs, config);
+    let is_rds = config.integration_type == IntegrationType::CloudWatch && is_rds_log_group(mctx);
 
     info!(
         "Will send {} logs in {} batches. (On average {} logs per batch)",
@@ -296,6 +329,7 @@ pub async fn process_batches(
                 send_transformed_batch(
                     exporter,
                     transformed,
+                    is_rds,
                     post_metadata_rebatch_for_rest,
                     batches_max_size,
                     send_permits,
@@ -411,6 +445,7 @@ async fn send_transformed_logs(
     send_transformed_batch(
         exporter,
         logs,
+        false,
         config.post_metadata_rebatch_for_rest(),
         config.batches_max_size,
         send_permits,
@@ -423,6 +458,7 @@ async fn send_transformed_logs(
 async fn send_transformed_batch(
     exporter: DynLogExporter,
     logs: Vec<ProcessedLog>,
+    is_rds: bool,
     rebatch_for_rest: bool,
     batches_max_size: usize,
     send_permits: std::sync::Arc<tokio::sync::Semaphore>,
@@ -441,7 +477,7 @@ async fn send_transformed_batch(
                 .acquire_owned()
                 .await
                 .map_err(|_| Error::from("send permit semaphore closed".to_string()))?;
-            send_logs(exporter, batch).await
+            send_logs(exporter, batch, is_rds).await
         }
     };
 
@@ -875,10 +911,18 @@ fn convert_to_processed_log(
     }
 }
 
-async fn send_logs(exporter: DynLogExporter, logs: Vec<ProcessedLog>) -> Result<(), Error> {
+async fn send_logs(
+    exporter: DynLogExporter,
+    logs: Vec<ProcessedLog>,
+    is_rds: bool,
+) -> Result<(), Error> {
     let number_of_logs = logs.len();
     let start_time = Instant::now();
-    exporter.export(logs).await?;
+    if is_rds {
+        exporter.export_rds(logs).await?;
+    } else {
+        exporter.export(logs).await?;
+    }
     tracing::info!(
         "Delivered {} log records in {}ms.",
         number_of_logs,
@@ -997,6 +1041,191 @@ mod tests {
             log_group_tags_cache_ttl_seconds: 300,
             disable_log_severity_detection: false,
         }
+    }
+
+    #[tokio::test]
+    async fn cloudwatch_rest_export_adds_rds_headers_only_for_rds_log_groups() {
+        use aws_lambda_events::cloudwatch_logs::LogEntry;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/logs/v1/singles"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let mut config = test_config();
+        config.integration_type = IntegrationType::CloudWatch;
+        config.export = LogExportConfig::CoralogixRest {
+            endpoint: server.uri(),
+            api_key: "test".into(),
+        };
+        let exporter = crate::logs::exporter::build_exporter(&config).unwrap();
+        let aws_config = aws_config::SdkConfig::builder().build();
+        let logs_client = aws_sdk_cloudwatchlogs::Client::from_conf(
+            aws_sdk_cloudwatchlogs::Config::builder()
+                .behavior_version(aws_config::BehaviorVersion::latest())
+                .http_client(aws_smithy_http_client::test_util::StaticReplayClient::new(
+                    vec![],
+                ))
+                .build(),
+        );
+
+        for log_group in [
+            "/aws/rds/instance/example/postgresql",
+            "/aws/lambda/example",
+            "/aws/rds/cluster/example/postgresql",
+            "/aws/rds-like/example",
+        ] {
+            let mut entry = LogEntry::default();
+            entry.message = "example log".to_string();
+            let mut event = AwsLogs::default();
+            event.data.log_group = log_group.to_string();
+            event.data.message_type = "DATA_MESSAGE".to_string();
+            event.data.log_events.push(entry);
+            process::cloudwatch_logs(
+                &process::MetadataContext::new(),
+                event,
+                exporter.clone(),
+                &config,
+                &logs_client,
+                &aws_config,
+            )
+            .await
+            .unwrap();
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        for (request, is_rds) in requests.iter().zip([true, false, true, false]) {
+            assert_eq!(
+                request.headers.get("cx-source-integration-type"),
+                is_rds.then_some(&http::HeaderValue::from_static("infra-monitoring-db")),
+            );
+            assert_eq!(
+                request.headers.get("cx-entity-type"),
+                is_rds.then_some(&http::HeaderValue::from_static("logs")),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_kinesis_records_stay_in_one_otlp_batch() {
+        let mut config = test_config();
+        config.integration_type = IntegrationType::Kinesis;
+        config.export = LogExportConfig::CollectorOtlpGrpc {
+            endpoint: "http://collector:4317".into(),
+            headers: Default::default(),
+        };
+        let logs = [
+            "/aws/lambda/example",
+            "/aws/rds/instance/example/postgresql",
+        ]
+        .map(|group| LogWithMeta {
+            log: group.to_string(),
+            mctx: metadata_context([("cw.log.group", group)]),
+        })
+        .into();
+        let exporter = Arc::new(RecordingExporter::default());
+        process_batches_with_meta(
+            logs,
+            "app",
+            "sub",
+            &config,
+            exporter.clone(),
+            &aws_config::SdkConfig::builder().build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exporter.batch_sizes(), [2]);
+        assert_eq!(exporter.take_logs()[0].body, "/aws/lambda/example");
+    }
+
+    #[tokio::test]
+    async fn kinesis_rest_export_tags_only_rds_log_group_batches() {
+        use aws_lambda_events::kinesis::KinesisEventRecord;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/logs/v1/singles"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut config = test_config();
+        config.integration_type = IntegrationType::Kinesis;
+        config.export = LogExportConfig::CoralogixRest {
+            endpoint: server.uri(),
+            api_key: "test".into(),
+        };
+        let exporter = crate::logs::exporter::build_exporter(&config).unwrap();
+
+        let kinesis_record = |data: Vec<u8>| {
+            let mut record = KinesisEventRecord::default();
+            record.kinesis.data.0 = data;
+            record
+        };
+        let cloudwatch_record = |log_group: &str, message: &str| {
+            kinesis_record(
+                serde_json::to_vec(&serde_json::json!({
+                    "owner": "123456789012",
+                    "logGroup": log_group,
+                    "logStream": "stream",
+                    "subscriptionFilters": [],
+                    "messageType": "DATA_MESSAGE",
+                    "logEvents": [{"id": "1", "timestamp": 0, "message": message}]
+                }))
+                .unwrap(),
+            )
+        };
+        let records = vec![
+            cloudwatch_record("/aws/rds/instance/example/postgresql", "rds log"),
+            kinesis_record(b"raw kinesis log".to_vec()),
+            cloudwatch_record("/aws/lambda/example", "lambda log"),
+        ];
+
+        process::kinesis_logs(
+            &process::MetadataContext::new(),
+            records,
+            exporter,
+            &config,
+            &aws_config::SdkConfig::builder().build(),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let (tagged, untagged): (Vec<_>, Vec<_>) = requests.iter().partition(|request| {
+            let source = request.headers.get("cx-source-integration-type");
+            let entity = request.headers.get("cx-entity-type");
+            assert!(
+                (source.is_none() && entity.is_none())
+                    || (source == Some(&http::HeaderValue::from_static("infra-monitoring-db"))
+                        && entity == Some(&http::HeaderValue::from_static("logs")))
+            );
+            source.is_some()
+        });
+        assert_eq!(tagged.len(), 1);
+        let body = |request: &&wiremock::Request| {
+            let mut body = String::new();
+            std::io::Read::read_to_string(
+                &mut flate2::read::GzDecoder::new(request.body.as_slice()),
+                &mut body,
+            )
+            .unwrap();
+            body
+        };
+        let tagged: String = tagged.iter().map(body).collect();
+        let untagged: String = untagged.iter().map(body).collect();
+        assert!(tagged.contains("rds log"));
+        assert!(!tagged.contains("lambda log"));
+        assert!(!tagged.contains("raw kinesis log"));
+        assert!(untagged.contains("lambda log"));
+        assert!(untagged.contains("raw kinesis log"));
+        assert!(!untagged.contains("rds log"));
     }
 
     fn starlark_config(add_metadata: &str, after_metadata: bool, script: &str) -> Config {
