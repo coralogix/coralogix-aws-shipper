@@ -3875,8 +3875,9 @@ dependencies = [
 
 [[package]]
 name = "protofetch"
-version = "0.1.22"
-source = "git+https://github.com/coralogix/protofetch.git?rev=e2c13ebd54f085ef3ddeb7e0b5ceaa7939ea3293#e2c13ebd54f085ef3ddeb7e0b5ceaa7939ea3293"
+version = "0.1.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb9017ad0a3b8518cbd8561d181b9742a14af5e476aad97458aab33ab2a11edf"
 dependencies = [
  "anyhow",
  "fs4",

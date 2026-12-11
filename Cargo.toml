@@ -75,7 +75,3 @@ harness = false
 name = "log_export"
 path = "benches/log_export.rs"
 harness = false
-
-[patch.crates-io]
-# Use the fix from Protofetch #277 until it is published on crates.io.
-protofetch = { git = "https://github.com/coralogix/protofetch.git", rev = "e2c13ebd54f085ef3ddeb7e0b5ceaa7939ea3293" }
