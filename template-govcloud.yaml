@@ -608,7 +608,7 @@ Mappings:
   # validated then (INFOSEC-9192).
   Release:
     Shipper:
-      Version: 1.5.3
+      Version: 1.5.4
 
 # ---------------------------------------------------------------
 # Conditions

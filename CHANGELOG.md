@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### 🔐 Security 🔐
+
+- Update Protofetch to 0.1.23 to remove the optional `rsa` and `crypto-bigint`
+  entries from the lockfile (CVE-2023-49092 and RUSTSEC-2026-0387).
+
 ## v1.5.3 / 2026-12-09
 
 ### 🔐 Security 🔐
