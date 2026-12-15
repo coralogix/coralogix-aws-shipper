@@ -180,8 +180,8 @@ Collector route sends these headers — the direct Coralogix routes keep their
 own credentials and ignore `OtlpHeaders`. Transaction Search spans use the
 same `OTLPEndpoint` route and send the same `OtlpHeaders`.
 
-OTLP requests group records with the same application and subsystem into one
-resource while keeping multiple resources in shared, size-limited requests.
+OTLP groups records by application, subsystem, and source integration type.
+Multiple resources can share one size-limited request.
 Structured JSON bodies retain nested arrays and objects. Because OTLP
 `AnyValue` has no null variant, JSON `null` maps to the OTLP string `"null"`.
 The configured Collector can perform additional gateway enrichment before
@@ -418,7 +418,7 @@ The `AddMetadata` parameter allows you to add metadata to the log message. The m
 > If a parser previously read plain text directly from the log body, it now needs to read the `text` field. Previously unwrapped arrays, numbers, booleans, and null values move under `message`. JSON objects keep their existing fields at the root and gain metadata fields.
 > Before upgrading, test parsing rules and post-metadata Starlark scripts that depend on the previous structure.
 
-CloudWatch log groups starting with `/aws/rds/` automatically include `cw.log.group`, `cw.log.stream`, `cw.owner`, and `cw.region` when available, including subscriptions delivered through Kinesis. Each log carries `db-logs` in the REST Singles field `cx_source_integration_type` or the OTLP log attribute `cx.source.integration.type`.
+CloudWatch log groups starting with `/aws/rds/` automatically include `cw.log.group`, `cw.log.stream`, `cw.owner`, and `cw.region` when available, including subscriptions delivered through Kinesis. Each log carries `db-logs` in the REST Singles field `cxSourceIntegrationType` or the OTLP resource attribute `cx.source.integration.type`.
 
 The shipper uses the subscription's `@aws.region` system field, then the Lambda function's `AWS_REGION`. If neither is available, it omits `cw.region`. For centralized cross-region delivery, enable [system field emission](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/SubscriptionFilters.html) on the subscription. Otherwise the Lambda region can differ from the source region.
 

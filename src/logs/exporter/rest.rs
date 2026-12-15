@@ -126,7 +126,7 @@ mod tests {
             "severity":3,"text":{"level":"info"},"hiResTimestamp":"0","className":null,
             "methodName":null,"threadId":null,"category":null});
         let mut tagged = expected.clone();
-        tagged["cx_source_integration_type"] = json!("db-logs");
+        tagged["cxSourceIntegrationType"] = json!("db-logs");
         assert_eq!(entries, json!([tagged, expected]));
     }
 

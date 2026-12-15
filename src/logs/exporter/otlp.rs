@@ -331,31 +331,33 @@ fn otlp_severity(severity: LogSeverity) -> (SeverityNumber, &'static str) {
 /// Builds an OTLP export request for exporter delivery, request-building tests,
 /// and Criterion mapping benchmarks.
 pub fn build_export_request(logs: &[ProcessedLog]) -> ExportLogsServiceRequest {
-    let mut groups: BTreeMap<(&str, &str), Vec<&ProcessedLog>> = BTreeMap::new();
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
     for log in logs {
         groups
-            .entry((&log.application_name, &log.subsystem_name))
+            .entry((
+                &log.application_name,
+                &log.subsystem_name,
+                log.source_integration_type,
+            ))
             .or_default()
             .push(log);
     }
 
     let resource_logs = groups
         .into_iter()
-        .map(|((application, subsystem), logs)| {
-            let attributes = vec![
-                KeyValue {
-                    key: "cx.application.name".to_string(),
-                    value: Some(AnyValue {
-                        value: Some(any_value::Value::StringValue(application.to_string())),
-                    }),
-                },
-                KeyValue {
-                    key: "cx.subsystem.name".to_string(),
-                    value: Some(AnyValue {
-                        value: Some(any_value::Value::StringValue(subsystem.to_string())),
-                    }),
-                },
-            ];
+        .map(|((application, subsystem, integration), logs)| {
+            let attribute = |key: &str, value: &str| KeyValue {
+                key: key.into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue(value.into())),
+                }),
+            };
+            let mut attributes = Vec::with_capacity(if integration.is_some() { 3 } else { 2 });
+            attributes.push(attribute("cx.application.name", application));
+            attributes.push(attribute("cx.subsystem.name", subsystem));
+            if let Some(kind) = integration {
+                attributes.push(attribute("cx.source.integration.type", kind));
+            }
             let log_records = logs
                 .into_iter()
                 .map(|log| {
@@ -367,15 +369,7 @@ pub fn build_export_request(logs: &[ProcessedLog]) -> ExportLogsServiceRequest {
                         severity_number: severity_number.into(),
                         severity_text: severity_text.to_string(),
                         body: Some(json_to_any_value(log.body.clone())),
-                        attributes: match log.source_integration_type {
-                            None => Vec::new(),
-                            Some(kind) => vec![KeyValue {
-                                key: "cx.source.integration.type".into(),
-                                value: Some(AnyValue {
-                                    value: Some(any_value::Value::StringValue(kind.into())),
-                                }),
-                            }],
-                        },
+                        attributes: Vec::new(),
                         dropped_attributes_count: 0,
                         flags: 0,
                         trace_id: Vec::new(),
@@ -524,24 +518,44 @@ mod tests {
     }
 
     #[test]
-    fn integration_type_is_a_per_record_otlp_attribute() {
-        let plain = log("a", "s", serde_json::json!("body"));
-        let mut db = plain.clone();
+    fn mixed_integrations_share_a_request_but_have_separate_resources() {
+        let plain = log("a", "s", serde_json::json!("plain"));
+        let mut db = log("a", "s", serde_json::json!("database"));
         db.source_integration_type = Some("db-logs");
-        let bytes = build_export_request(&[db, plain]).encode_to_vec();
+        let bytes = build_export_request(&[db.clone(), plain, db]).encode_to_vec();
         let request = ExportLogsServiceRequest::decode(bytes.as_slice()).unwrap();
-        assert_eq!(request.resource_logs.len(), 1);
-        let records = &request.resource_logs[0].scope_logs[0].log_records;
-        assert_eq!(
-            records[0].attributes,
-            vec![KeyValue {
-                key: "cx.source.integration.type".into(),
-                value: Some(AnyValue {
-                    value: Some(any_value::Value::StringValue("db-logs".into()))
-                })
-            }]
-        );
-        assert!(records[1].attributes.is_empty());
+        assert_eq!(request.resource_logs.len(), 2);
+        for group in &request.resource_logs {
+            let attributes = &group.resource.as_ref().unwrap().attributes;
+            let records = &group.scope_logs[0].log_records;
+            assert!(records.iter().all(|record| record.attributes.is_empty()));
+            let integration: Vec<_> = attributes
+                .iter()
+                .filter(|kv| kv.key == "cx.source.integration.type")
+                .collect();
+            let expected_body = if integration.is_empty() {
+                assert_eq!(records.len(), 1);
+                "plain"
+            } else {
+                assert_eq!(integration.len(), 1);
+                assert_eq!(
+                    integration[0].value,
+                    Some(AnyValue {
+                        value: Some(any_value::Value::StringValue("db-logs".into()))
+                    })
+                );
+                assert_eq!(records.len(), 2);
+                "database"
+            };
+            for record in records {
+                assert_eq!(
+                    record.body,
+                    Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(expected_body.into()))
+                    })
+                );
+            }
+        }
     }
 
     #[test]
