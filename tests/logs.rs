@@ -3941,3 +3941,224 @@ async fn test_s3_event_starlark_unnest() {
     )
     .await;
 }
+
+mod namespace_enrichment {
+    use super::*;
+    use aws_lambda_events::{cloudwatch_logs::AwsLogs, kinesis::KinesisEventRecord};
+    use coralogix_aws_shipper::logs::{
+        model::LogSeverity,
+        process::{cloudwatch_logs, kinesis_logs, MetadataContext},
+    };
+    use serde_json::json;
+
+    const INSTANCE: &str = "/aws/rds/instance/db/error";
+    const CLUSTER: &str = "/aws/rds/cluster/aurora/postgresql";
+
+    fn envelope(group: &str, message: &str) -> Value {
+        json!({"owner":"123","logGroup":group,"logStream":"stream","subscriptionFilters":[],
+            "messageType":"DATA_MESSAGE","logEvents":[{"id":"1","timestamp":1,"message":message}]})
+    }
+
+    async fn direct(event: Value, selected: &str, tags: bool) -> ProcessedLog {
+        let mut config = Config::load_from_env().unwrap();
+        config.add_metadata = selected.into();
+        let metadata = MetadataContext::default();
+        if tags {
+            metadata.insert("cw.tags".into(), Some(json!({"env":"prod"}).to_string()));
+        }
+        let mut logs = AwsLogs::default();
+        logs.data = serde_json::from_value(event).unwrap();
+        let exporter = Arc::new(FakeLogExporter::new());
+        cloudwatch_logs(
+            &metadata,
+            logs,
+            exporter.clone(),
+            &config,
+            &get_mock_logsclient(None).unwrap(),
+            &test_sdk_config(),
+        )
+        .await
+        .unwrap();
+        exporter.take_singles().remove(0).entries.remove(0)
+    }
+
+    fn vars(
+        region: Option<&'static str>,
+        custom: Option<&'static str>,
+    ) -> [(&'static str, Option<&'static str>); 8] {
+        [
+            ("CORALOGIX_API_KEY", Some("test")),
+            ("CORALOGIX_ENDPOINT", Some("localhost:8080")),
+            ("APP_NAME", Some("app")),
+            ("SUB_NAME", Some("sub")),
+            ("AWS_REGION", region),
+            ("SAMPLING", Some("1")),
+            ("INTEGRATION_TYPE", Some("CloudWatch")),
+            ("CUSTOM_METADATA", custom),
+        ]
+    }
+
+    #[tokio::test]
+    async fn direct_defaults_and_selected_fields_share_one_envelope() {
+        temp_env::async_with_vars(vars(Some("eu-west-1"), None), async {
+            for group in [INSTANCE, CLUSTER] {
+                let mut event = envelope(group, r#"{"level":"ERROR","id":1}"#);
+                event["@aws.region"] = json!("us-east-2");
+                for selected in [
+                    "",
+                    "cw.owner",
+                    "cw.log.group,cw.log.stream",
+                    "cw.owner,cw.region,cw.log.group,cw.log.stream,cw.owner",
+                ] {
+                    let log = direct(event.clone(), selected, false).await;
+                    assert_eq!(log.source_integration_type, Some("db-logs"));
+                    assert_eq!(log.severity, LogSeverity::Error);
+                    assert_eq!(
+                        (&*log.application_name, &*log.subsystem_name),
+                        ("app", "sub")
+                    );
+                    let mut expected = json!({
+                        "cw.log.group":group, "cw.log.stream":"stream",
+                        "cw.owner":"123", "cw.region":"us-east-2"
+                    });
+                    if selected.is_empty() {
+                        expected["level"] = json!("ERROR");
+                        expected["id"] = json!(1);
+                    } else {
+                        expected["message"] = json!({"level":"ERROR","id":1});
+                    }
+                    assert_eq!(log.body, expected);
+                }
+            }
+            let plain = direct(envelope(INSTANCE, "hello"), "", true).await;
+            assert_eq!(plain.body["text"], "hello");
+            assert_eq!(plain.body["cw.tags"], json!({"env":"prod"}));
+            assert_eq!(plain.body["cw.region"], "eu-west-1");
+            let array = direct(envelope(CLUSTER, "[1,2]"), "", false).await;
+            assert_eq!(array.body["message"], json!([1, 2]));
+            let existing = direct(
+                envelope(CLUSTER, r#"{"cw.owner":"mine","cw.tags":{"x":1}}"#),
+                "",
+                true,
+            )
+            .await;
+            assert_eq!(existing.body["cw.owner"], "mine");
+            assert_eq!(existing.body["cw.tags"], json!({"x":1}));
+            let other = direct(envelope("/aws/lambda/a", "hello"), "cw.region", false).await;
+            assert_eq!(other.source_integration_type, None);
+            assert_eq!(
+                other.body,
+                json!({"message":"hello","cw.region":"eu-west-1"})
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn custom_fields_aliases_and_missing_region() {
+        let env = vars(None, Some("cw.owner=custom,team=data"));
+        temp_env::async_with_vars(env, async {
+            let log = direct(
+                envelope(CLUSTER, "hello"),
+                "stream_name,loggroup_name,cw.owner",
+                true,
+            )
+            .await;
+            let expected = json!({
+                "message":"hello", "cw.log.group":CLUSTER, "cw.log.stream":"stream",
+                "cw.owner":"custom", "stream_name":"stream", "loggroup_name":CLUSTER,
+                "team":"data", "cw.tags":{"env":"prod"}
+            });
+            assert_eq!(log.body, expected);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mixed_kinesis_keeps_routing_local_through_fan_out() {
+        temp_env::async_with_vars(vars(Some("eu-west-1"), None), async {
+            let mut config = Config::load_from_env().unwrap();
+            config.integration_type = coralogix_aws_shipper::logs::config::IntegrationType::Kinesis;
+            let mut record = KinesisEventRecord::default();
+            record.event_id = Some("record-1".into());
+            record.kinesis.data.0 = serde_json::to_vec(&envelope(INSTANCE, "hello")).unwrap();
+            let exporter = Arc::new(FakeLogExporter::new());
+            config.add_metadata = "kinesis.event.id,cw.owner".into();
+            kinesis_logs(
+                &MetadataContext::default(),
+                vec![record],
+                exporter.clone(),
+                &config,
+                &test_sdk_config(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                exporter.take_singles()[0].entries[0].body,
+                json!({
+                    "message":"hello", "cw.log.group":INSTANCE, "cw.log.stream":"stream",
+                    "cw.region":"eu-west-1", "cw.owner":"123", "kinesis.event.id":"record-1"
+                })
+            );
+            config.add_metadata.clear();
+            for after in [false, true] {
+                config.starlark_transform_after_metadata = after;
+                config.starlark_script =
+                    Some("def transform(event):\n    return [event, event]\n".into());
+                let mut db = envelope(INSTANCE, r#"{"id":1}"#);
+                db["@aws.region"] = json!("us-west-2");
+                let records = [
+                    db,
+                    json!({"cw.log.group":INSTANCE}),
+                    envelope(CLUSTER, r#"{"id":2}"#),
+                    envelope("/aws/lambda/x", r#"{"id":3}"#),
+                ]
+                .into_iter()
+                .map(|value| {
+                    let mut record = KinesisEventRecord::default();
+                    record.kinesis.data.0 = serde_json::to_vec(&value).unwrap();
+                    record
+                })
+                .collect();
+                let exporter = Arc::new(FakeLogExporter::new());
+                kinesis_logs(
+                    &MetadataContext::default(),
+                    records,
+                    exporter.clone(),
+                    &config,
+                    &test_sdk_config(),
+                )
+                .await
+                .unwrap();
+                let batches = exporter.take_singles();
+                assert_eq!(batches.len(), 1);
+                let logs = &batches[0].entries;
+                assert_eq!(logs.len(), 8);
+                for (i, log) in logs.iter().enumerate() {
+                    assert_eq!(
+                        log.source_integration_type,
+                        (i / 2 % 2 == 0).then_some("db-logs")
+                    );
+                    assert_eq!(
+                        (&*log.application_name, &*log.subsystem_name),
+                        ("app", "sub")
+                    );
+                    // Only the raw message contains the literal "/error" suffix.
+                    let severity = if i / 2 == 1 {
+                        LogSeverity::Error
+                    } else {
+                        LogSeverity::Info
+                    };
+                    assert_eq!(log.severity, severity);
+                    match i / 2 {
+                        0 => assert_eq!(log.body["cw.region"], "us-west-2"),
+                        1 => assert_eq!(log.body, json!({"cw.log.group":INSTANCE})),
+                        2 => assert_eq!(log.body["cw.region"], "eu-west-1"),
+                        _ => assert_eq!(log.body, json!({"id":3})),
+                    }
+                }
+            }
+        })
+        .await;
+    }
+}

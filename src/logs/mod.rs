@@ -17,6 +17,7 @@ use crate::logs::exporter::DynLogExporter;
 pub mod config;
 pub mod coralogix;
 pub mod ecr;
+mod enrichment;
 pub mod exporter;
 pub mod model;
 pub mod process;

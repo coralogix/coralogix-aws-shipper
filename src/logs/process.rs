@@ -1,3 +1,4 @@
+use super::enrichment::{resolve, EnrichmentRule, ENRICHMENT_RULES};
 use aws_lambda_events::cloudwatch_logs::AwsLogs;
 use aws_lambda_events::cloudwatch_logs::LogData;
 use aws_lambda_events::ecr_scan::EcrScanEvent;
@@ -44,25 +45,61 @@ static METADATA_EVALUATION_DEFAULT: Lazy<Regex> = Lazy::new(|| {
 });
 
 #[derive(Default, Clone)]
+struct Metadata {
+    fields: HashMap<String, Option<String>>,
+    rule: Option<&'static EnrichmentRule>,
+}
+
+#[derive(Default, Clone)]
 pub struct MetadataContext {
-    inner: Arc<RwLock<HashMap<String, Option<String>>>>,
+    inner: Arc<RwLock<Metadata>>,
 }
 
 impl MetadataContext {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self::default()
+    }
+
+    pub(super) fn rule(&self) -> Option<&'static EnrichmentRule> {
+        self.inner.read().unwrap().rule
+    }
+
+    fn set_cloudwatch(&self, event: &LogData) {
+        let region = event
+            .other
+            .get("@aws.region")
+            .or_else(|| event.other.get("systemFields")?.get("@aws.region"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("AWS_REGION")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let mut inner = self.inner.write().unwrap();
+        inner.rule = resolve(&event.log_group, ENRICHMENT_RULES);
+        inner
+            .fields
+            .insert("cw.log.group".into(), Some(event.log_group.clone()));
+        inner
+            .fields
+            .insert("cw.log.stream".into(), Some(event.log_stream.clone()));
+        inner
+            .fields
+            .insert("cw.owner".into(), Some(event.owner.clone()));
+        inner.fields.insert("cw.region".into(), region);
     }
 
     pub fn insert(&self, key: String, value: Option<String>) {
         let mut inner = self.inner.write().unwrap();
-        inner.insert(key, value);
+        inner.fields.insert(key, value);
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
         let inner = self.inner.read().unwrap();
-        inner.get(key).cloned()?
+        inner.fields.get(key).cloned()?
     }
 
     /// Creates an independent snapshot of this context with the current key-value pairs.
@@ -878,12 +915,7 @@ async fn process_cloudwatch_logs(
     }
 
     // Add CW metadata only after we know we'll export
-    metadata.insert("cw.log.group".to_string(), Some(cw_event.log_group.clone()));
-    metadata.insert(
-        "cw.log.stream".to_string(),
-        Some(cw_event.log_stream.clone()),
-    );
-    metadata.insert("cw.owner".to_string(), Some(cw_event.owner.clone()));
+    metadata.set_cloudwatch(&cw_event);
 
     let log_entries: Vec<String> = cw_event
         .log_events

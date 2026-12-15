@@ -8,6 +8,7 @@ use prost::Message;
 fn logs(count: usize, unique_resources: bool) -> Vec<ProcessedLog> {
     (0..count)
         .map(|index| ProcessedLog {
+            source_integration_type: None,
             application_name: if unique_resources {
                 format!("app-{index}")
             } else {

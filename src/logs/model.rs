@@ -13,6 +13,7 @@ pub enum LogSeverity {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessedLog {
+    pub source_integration_type: Option<&'static str>,
     pub application_name: String,
     pub subsystem_name: String,
     pub body: Value,
@@ -28,6 +29,7 @@ mod tests {
     fn processed_log_is_protocol_neutral() {
         let timestamp = OffsetDateTime::UNIX_EPOCH;
         let log = ProcessedLog {
+            source_integration_type: None,
             application_name: "app".to_string(),
             subsystem_name: "sub".to_string(),
             body: serde_json::json!({"message": "hello"}),

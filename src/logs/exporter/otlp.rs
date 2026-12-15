@@ -367,7 +367,16 @@ pub fn build_export_request(logs: &[ProcessedLog]) -> ExportLogsServiceRequest {
                         severity_number: severity_number.into(),
                         severity_text: severity_text.to_string(),
                         body: Some(json_to_any_value(log.body.clone())),
-                        attributes: Vec::new(),
+                        attributes: log
+                            .source_integration_type
+                            .into_iter()
+                            .map(|kind| KeyValue {
+                                key: "cx.source.integration.type".into(),
+                                value: Some(AnyValue {
+                                    value: Some(any_value::Value::StringValue(kind.into())),
+                                }),
+                            })
+                            .collect(),
                         dropped_attributes_count: 0,
                         flags: 0,
                         trace_id: Vec::new(),
@@ -506,12 +515,34 @@ mod tests {
 
     fn log(app: &str, sub: &str, body: serde_json::Value) -> ProcessedLog {
         ProcessedLog {
+            source_integration_type: None,
             application_name: app.to_string(),
             subsystem_name: sub.to_string(),
             body,
             severity: LogSeverity::Info,
             timestamp: OffsetDateTime::UNIX_EPOCH,
         }
+    }
+
+    #[test]
+    fn integration_type_is_a_per_record_otlp_attribute() {
+        let plain = log("a", "s", serde_json::json!("body"));
+        let mut db = plain.clone();
+        db.source_integration_type = Some("db-logs");
+        let bytes = build_export_request(&[db, plain]).encode_to_vec();
+        let request = ExportLogsServiceRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(request.resource_logs.len(), 1);
+        let records = &request.resource_logs[0].scope_logs[0].log_records;
+        assert_eq!(
+            records[0].attributes,
+            vec![KeyValue {
+                key: "cx.source.integration.type".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue("db-logs".into()))
+                })
+            }]
+        );
+        assert!(records[1].attributes.is_empty());
     }
 
     #[test]

@@ -174,6 +174,7 @@ fn test_log() -> coralogix_aws_shipper::logs::model::ProcessedLog {
     use coralogix_aws_shipper::logs::model::{LogSeverity, ProcessedLog};
 
     ProcessedLog {
+        source_integration_type: None,
         application_name: "application".to_string(),
         subsystem_name: "subsystem".to_string(),
         body: serde_json::json!({"message": "hello"}),

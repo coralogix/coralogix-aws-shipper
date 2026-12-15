@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Logs
+
+- Automatically enrich RDS and Aurora CloudWatch logs with group, stream, owner
+  and available region, and identify each as `db-logs` over REST and OTLP.
+  Support `cw.region` in AddMetadata and isolate Kinesis record metadata.
+
 ### 🔐 Security 🔐
 
 - Update Protofetch to 0.1.23 to remove the optional `rsa` and `crypto-bigint`
