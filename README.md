@@ -388,7 +388,7 @@ Use the following options if you need to configure a private link with Coralogix
 
 ### Metadata
 
-The metadata features decribed below are only available in `coralogix-aws-shipper v1.1.0` and later.
+The metadata features described below are only available in `coralogix-aws-shipper v1.1.0` and later.
 
 The `AddMetadata` parameter allows you to add metadata to the log message. The metadata is added to the log message as a JSON object. The metadata is specific to the integration type. For example, for S3, the metadata is `s3.object.key` and `s3.bucket`. For CloudWatch, the metadata is `cw.log.group` and `cw.log.stream`. See table below for full list.
 
@@ -398,8 +398,8 @@ The `AddMetadata` parameter allows you to add metadata to the log message. The m
 | S3               | s3.object.key            | The key/path of the S3 object         |
 | CloudWatch       | cw.log.group             | The name of the CloudWatch log group  |
 | CloudWatch       | cw.log.stream            | The name of the CloudWatch log stream |
-| CloudWatch       | cw.owner                 | Subscription payload owner            |
-| CloudWatch       | cw.region                | Source region or Lambda region        |
+| CloudWatch       | cw.owner                 | The AWS account ID that owns the log group |
+| CloudWatch       | cw.region                | The region of the log source, or the Lambda region when the source region is unavailable |
 | Kafka            | kafka.topic              | The name of the Kafka topic           |
 | MSK              | kafka.topic              | The name of the Kafka topic           |
 | Kinesis          | kinesis.event.id         | The Kinesis event ID                  |
@@ -411,20 +411,29 @@ The `AddMetadata` parameter allows you to add metadata to the log message. The m
 | Ecr              | ecr.scan.id              | The ECR scan ID                       |
 | Ecr              | ecr.scan.source          | The ECR scan source                   |
 
-#### Automatic RDS and Aurora metadata
+Except for the automatic RDS and Aurora fields described below, select the fields you need with `AddMetadata`. For example, use `s3.object.key,s3.bucket` for S3. A CloudWatch subscription delivered through Kinesis can include fields from both sources.
+
+#### Automatic metadata for RDS and Aurora (Database Monitoring)
+
+For CloudWatch log groups starting with `/aws/rds/`, the shipper automatically adds `cw.log.group`, `cw.log.stream`, and `cw.owner`. It also adds `cw.region` when available. This also applies to subscriptions delivered through Kinesis.
+
+The shipper tags each matching log as `db-logs`. REST Singles sets the `cxSourceIntegrationType` field on each entry. OTLP sets the `cx.source.integration.type` resource attribute.
 
 > [!WARNING]
-> **Upgrading can change the structure of RDS and Aurora logs.** Enrichment is enabled by default for `/aws/rds/` log groups, even when `AddMetadata` is empty.
-> If a parser previously read plain text directly from the log body, it now needs to read the `text` field. Previously unwrapped arrays, numbers, booleans, and null values move under `message`. JSON objects keep their existing fields at the root and gain metadata fields.
-> Before upgrading, test parsing rules and post-metadata Starlark scripts that depend on the previous structure.
+> **Upgrading can change the structure of RDS and Aurora logs.** Enrichment is on by default even when `AddMetadata` is empty. A parser that previously read plain text directly from the log body now needs to read the `text` field. Before upgrading, test parsing rules and post-metadata Starlark scripts that depend on the previous structure.
 
-CloudWatch log groups starting with `/aws/rds/` automatically include `cw.log.group`, `cw.log.stream`, `cw.owner`, and `cw.region` when available, including subscriptions delivered through Kinesis. Each log carries `db-logs` in the REST Singles field `cxSourceIntegrationType` or the OTLP resource attribute `cx.source.integration.type`.
+| Log body | Before upgrading | After upgrading |
+| --- | --- | --- |
+| JSON object | Fields at the root | The same fields plus metadata at the root |
+| Plain text or JSON string | The string itself | The string under `text`, with metadata at the root |
+| Other JSON (array, number, boolean, `null`) | The value itself | The value under `message`, with metadata at the root |
+| Any log already wrapped by `AddMetadata` or `CustomMetadata` | The original log under `message`, with metadata at the root | The same structure, with the automatic fields added at the root |
 
-The shipper uses the subscription's `@aws.region` system field, then the Lambda function's `AWS_REGION`. If neither is available, it omits `cw.region`. For centralized cross-region delivery, enable [system field emission](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/SubscriptionFilters.html) on the subscription. Otherwise the Lambda region can differ from the source region.
+If the log already contains a root field with the same name as an automatic field, the shipper keeps the log's value. A field you also request through `AddMetadata` appears only once. `AddMetadata` still accepts the legacy aliases `loggroup_name` and `stream_name`.
 
-Automatic enrichment keeps JSON object fields at the root, wraps text under `text`, and wraps other JSON values under `message`. Existing fields take precedence. Applicable `AddMetadata` and `CustomMetadata` settings retain their usual `message` envelope. Requested fields and defaults appear once each. The legacy aliases `loggroup_name` and `stream_name` remain available on request.
+For `cw.region`, the shipper looks for `@aws.region` on the CloudWatch subscription payload and falls back to the Lambda function's `AWS_REGION`. If neither is available, it omits `cw.region`.
 
-For other sources, select the fields you need with `AddMetadata`. For example, use `s3.object.key,s3.bucket` for S3. A CloudWatch subscription delivered through Kinesis can include fields from both sources.
+In centralized cross-region delivery, the Lambda region can differ from the source region. Enable [system field emission](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutSubscriptionFilter.html#CWL-PutSubscriptionFilter-request-emitSystemFields) for `@aws.region` on the subscription. If the region appears only in an individual event's `extractedFields`, the shipper still uses the Lambda region when available.
 
 #### Dynamic subsystem or application name
 
@@ -580,7 +589,7 @@ The `StarlarkTransformAfterMetadata` parameter controls the transformation stage
 
 The default is backward compatible with existing deployments and scripts.
 
-When `StarlarkTransformAfterMetadata` is `true`, the script receives the body that would otherwise be exported. It includes automatic RDS and Aurora fields and metadata configured through `AddMetadata`, `CustomMetadata`, or enabled CloudWatch log group tags. Internal metadata that was not selected is not exposed.
+When `StarlarkTransformAfterMetadata` is `true`, the script receives the body that would otherwise be exported. It includes the automatic RDS and Aurora fields, plus any metadata configured through `AddMetadata`, `CustomMetadata`, or enabled CloudWatch log group tags. Internal metadata that was not selected is not exposed.
 
 When metadata is attached through `AddMetadata` or `CustomMetadata`, the existing output envelope places the original log under `event["message"]` and metadata at the root:
 
