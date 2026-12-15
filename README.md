@@ -413,6 +413,11 @@ The `AddMetadata` parameter allows you to add metadata to the log message. The m
 
 #### Automatic RDS and Aurora metadata
 
+> [!WARNING]
+> **Upgrading can change the structure of RDS and Aurora logs.** Enrichment is enabled by default for `/aws/rds/` log groups, even when `AddMetadata` is empty.
+> If a parser previously read plain text directly from the log body, it now needs to read the `text` field. Previously unwrapped arrays, numbers, booleans, and null values move under `message`. JSON objects keep their existing fields at the root and gain metadata fields.
+> Before upgrading, test parsing rules and post-metadata Starlark scripts that depend on the previous structure.
+
 CloudWatch log groups starting with `/aws/rds/` automatically include `cw.log.group`, `cw.log.stream`, `cw.owner`, and `cw.region` when available, including subscriptions delivered through Kinesis. Each log carries `db-logs` in the REST Singles field `cx_source_integration_type` or the OTLP log attribute `cx.source.integration.type`.
 
 The shipper uses the subscription's `@aws.region` system field, then the Lambda function's `AWS_REGION`. If neither is available, it omits `cw.region`. For centralized cross-region delivery, enable [system field emission](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/SubscriptionFilters.html) on the subscription. Otherwise the Lambda region can differ from the source region.

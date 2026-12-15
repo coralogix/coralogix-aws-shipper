@@ -4,8 +4,14 @@
 
 ### Logs
 
-- Automatically enrich RDS and Aurora CloudWatch logs with group, stream, owner
-  and available region, and identify each as `db-logs` over REST and OTLP.
+- **Upgrade impact for RDS and Aurora logs.** Enrichment is enabled by default
+  for `/aws/rds/` log groups, even with an empty `AddMetadata` setting. This can
+  break parsing rules that depend on the previous log structure. Previously
+  unwrapped text moves under `text`, other non-object JSON values move under
+  `message`, and JSON objects gain metadata fields at the root. Test affected
+  parsers and post-metadata Starlark scripts before upgrading.
+- Include CloudWatch group, stream, owner and available region on RDS and
+  Aurora logs, and identify each as `db-logs` over REST and OTLP.
   Support `cw.region` in AddMetadata and isolate Kinesis record metadata.
 
 ### 🔐 Security 🔐
