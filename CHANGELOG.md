@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.6.0 / 2026-12-15
 
 ### Logs
 
@@ -20,6 +20,8 @@
   record in the same batch.
 - The Coralogix Rust SDK upgrade fixes REST batch size calculations and
   supports an integration type on each REST Singles entry.
+
+## v1.5.4 / 2026-12-13
 
 ### 🔐 Security 🔐
 
