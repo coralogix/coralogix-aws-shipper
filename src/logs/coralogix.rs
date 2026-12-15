@@ -24,7 +24,7 @@ static JSON_EVALUATION_REGEX: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// A log string paired with an isolated per-record metadata context snapshot.
-/// Used by Kinesis and SQS text batching so that each log carries the metadata
+/// Used by CloudWatch, Kinesis and SQS text batching so each log carries the metadata
 /// of the specific record that produced it (e.g. `kinesis.event.source_arn`,
 /// `sqs.event.id`), enabling correct resolution of dynamic `APP_NAME`/`SUB_NAME`
 /// templates and `add_metadata` enrichment even when records are batched together.

@@ -3962,6 +3962,10 @@ mod namespace_enrichment {
     async fn direct(event: Value, selected: &str, tags: bool) -> ProcessedLog {
         let mut config = Config::load_from_env().unwrap();
         config.add_metadata = selected.into();
+        direct_batch(event, config, tags).await.remove(0)
+    }
+
+    async fn direct_batch(event: Value, config: Config, tags: bool) -> Vec<ProcessedLog> {
         let metadata = MetadataContext::default();
         if tags {
             metadata.insert("cw.tags".into(), Some(json!({"env":"prod"}).to_string()));
@@ -3979,7 +3983,9 @@ mod namespace_enrichment {
         )
         .await
         .unwrap();
-        exporter.take_singles().remove(0).entries.remove(0)
+        let mut batches = exporter.take_singles();
+        assert_eq!(batches.len(), 1);
+        batches.remove(0).entries
     }
 
     fn vars(
@@ -4003,7 +4009,7 @@ mod namespace_enrichment {
         temp_env::async_with_vars(vars(Some("eu-west-1"), None), async {
             for group in [INSTANCE, CLUSTER] {
                 let mut event = envelope(group, r#"{"level":"ERROR","id":1}"#);
-                event["@aws.region"] = json!("us-east-2");
+                event["logEvents"][0]["extractedFields"] = json!({"@aws.region":"us-east-2"});
                 for selected in [
                     "",
                     "cw.owner",
@@ -4052,6 +4058,39 @@ mod namespace_enrichment {
             );
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn event_regions_survive_filtering_sampling_and_fan_out() {
+        temp_env::async_with_vars(vars(Some("us-east-1"), None), async {
+            let mut event = envelope(CLUSTER, "unused");
+            event["logEvents"] = json!([
+                {"id":"0","timestamp":0,"message":"blocked","extractedFields":{"@aws.region":"us-east-2"}},
+                {"id":"1","timestamp":1,"message":"same","extractedFields":{"@aws.region":"eu-west-3"}},
+                {"id":"2","timestamp":2,"message":"skipped"},
+                {"id":"3","timestamp":3,"message":"same","extractedFields":{"@aws.region":"ap-south-1"}},
+                {"id":"4","timestamp":4,"message":"skipped"},
+                {"id":"5","timestamp":5,"message":"same","extractedFields":{"@aws.region":" "}}
+            ]);
+            for after in [false, true] {
+                let mut config = Config::load_from_env().unwrap();
+                config.starlark_script = Some("def transform(event):\n    return [event, event]\n".into());
+                config.starlark_transform_after_metadata = after;
+                config.blocking_pattern = "^blocked$".into();
+                config.sampling = 2;
+                config.sub_name = Some("{{cw.region}}".into());
+                let logs = direct_batch(event.clone(), config, true).await;
+                assert_eq!(logs.len(), 6);
+                for (pair, region) in logs.chunks_exact(2).zip(["eu-west-3", "ap-south-1", "us-east-1"]) {
+                    for log in pair {
+                        assert_eq!(log.body["text"], "same");
+                        assert_eq!(log.body["cw.region"], region);
+                        assert_eq!(log.subsystem_name, region);
+                        assert_eq!(log.body["cw.tags"], json!({"env":"prod"}));
+                    }
+                }
+            }
+        }).await;
     }
 
     #[tokio::test]
@@ -4106,7 +4145,10 @@ mod namespace_enrichment {
                 config.starlark_script =
                     Some("def transform(event):\n    return [event, event]\n".into());
                 let mut db = envelope(INSTANCE, r#"{"id":1}"#);
-                db["@aws.region"] = json!("us-west-2");
+                db["logEvents"][0]["extractedFields"] = json!({"@aws.region":"us-west-2"});
+                db["logEvents"].as_array_mut().unwrap().push(json!({
+                    "id":"2", "timestamp":2, "message":"{}", "extractedFields":{"@aws.region":"eu-west-3"}
+                }));
                 let records = [
                     db,
                     json!({"cw.log.group":INSTANCE}),
@@ -4133,29 +4175,24 @@ mod namespace_enrichment {
                 let batches = exporter.take_singles();
                 assert_eq!(batches.len(), 1);
                 let logs = &batches[0].entries;
-                assert_eq!(logs.len(), 8);
-                for (i, log) in logs.iter().enumerate() {
-                    assert_eq!(
-                        log.source_integration_type,
-                        (i / 2 % 2 == 0).then_some("db-logs")
-                    );
-                    assert_eq!(
-                        (&*log.application_name, &*log.subsystem_name),
-                        ("app", "sub")
-                    );
-                    // Only the raw message contains the literal "/error" suffix.
-                    let severity = if i / 2 == 1 {
-                        LogSeverity::Error
-                    } else {
-                        LogSeverity::Info
-                    };
-                    assert_eq!(log.severity, severity);
-                    match i / 2 {
-                        0 => assert_eq!(log.body["cw.region"], "us-west-2"),
-                        1 => assert_eq!(log.body, json!({"cw.log.group":INSTANCE})),
-                        2 => assert_eq!(log.body["cw.region"], "eu-west-1"),
-                        _ => assert_eq!(log.body, json!({"id":3})),
+                assert_eq!(logs.len(), 10);
+                for (pair, region) in logs.chunks_exact(2).zip([
+                    Some("us-west-2"), Some("eu-west-3"), None, Some("eu-west-1"), None
+                ]) {
+                    for log in pair {
+                        assert_eq!(log.source_integration_type, region.map(|_| "db-logs"));
+                        assert_eq!((&*log.application_name, &*log.subsystem_name), ("app", "sub"));
+                        assert_eq!(log.body.get("cw.region").and_then(Value::as_str), region);
                     }
+                }
+                for log in &logs[4..6] {
+                    assert_eq!(log.body, json!({"cw.log.group":INSTANCE}));
+                    // The raw message contains the literal "/error" suffix.
+                    assert_eq!(log.severity, LogSeverity::Error);
+                }
+                for log in &logs[8..] {
+                    assert_eq!(log.body, json!({"id":3}));
+                    assert_eq!(log.severity, LogSeverity::Info);
                 }
             }
         })

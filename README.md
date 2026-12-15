@@ -431,9 +431,9 @@ The shipper tags each matching log as `db-logs`. REST Singles sets the `cxSource
 
 If the log already contains a root field with the same name as an automatic field, the shipper keeps the log's value. A field you also request through `AddMetadata` appears only once. `AddMetadata` still accepts the legacy aliases `loggroup_name` and `stream_name`.
 
-For `cw.region`, the shipper looks for `@aws.region` on the CloudWatch subscription payload and falls back to the Lambda function's `AWS_REGION`. If neither is available, it omits `cw.region`.
+For `cw.region`, the shipper reads `@aws.region` from each CloudWatch log event's `extractedFields` and falls back to the Lambda function's `AWS_REGION`. If neither is available, it omits `cw.region`.
 
-In centralized cross-region delivery, the Lambda region can differ from the source region. Enable [system field emission](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutSubscriptionFilter.html#CWL-PutSubscriptionFilter-request-emitSystemFields) for `@aws.region` on the subscription. If the region appears only in an individual event's `extractedFields`, the shipper still uses the Lambda region when available.
+In centralized cross-region delivery, the Lambda region can differ from the source region. Enable [system field emission](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutSubscriptionFilter.html#CWL-PutSubscriptionFilter-request-emitSystemFields) for `@aws.region` on the subscription.
 
 #### Dynamic subsystem or application name
 
