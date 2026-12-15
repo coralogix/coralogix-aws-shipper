@@ -367,16 +367,15 @@ pub fn build_export_request(logs: &[ProcessedLog]) -> ExportLogsServiceRequest {
                         severity_number: severity_number.into(),
                         severity_text: severity_text.to_string(),
                         body: Some(json_to_any_value(log.body.clone())),
-                        attributes: log
-                            .source_integration_type
-                            .into_iter()
-                            .map(|kind| KeyValue {
+                        attributes: match log.source_integration_type {
+                            None => Vec::new(),
+                            Some(kind) => vec![KeyValue {
                                 key: "cx.source.integration.type".into(),
                                 value: Some(AnyValue {
                                     value: Some(any_value::Value::StringValue(kind.into())),
                                 }),
-                            })
-                            .collect(),
+                            }],
+                        },
                         dropped_attributes_count: 0,
                         flags: 0,
                         trace_id: Vec::new(),
