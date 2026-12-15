@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Logs
+
+- **Upgrade impact for RDS and Aurora logs.** Enrichment is enabled by default
+  for `/aws/rds/` log groups, even with an empty `AddMetadata` setting. This can
+  break parsing rules that depend on the previous log structure. Previously
+  unwrapped text moves under `text`, other non-object JSON values move under
+  `message`, and JSON objects gain metadata fields at the root. Test affected
+  parsers and post-metadata Starlark scripts before upgrading.
+- RDS and Aurora logs now include the CloudWatch log group, stream, owner,
+  and the region when available.
+- The shipper tags RDS and Aurora logs as `db-logs` over REST and OTLP.
+  REST routing requires an endpoint that supports `cxSourceIntegrationType`.
+  Older endpoints can accept the logs without applying Database Monitoring routing.
+- You can select `cw.region` in `AddMetadata` for any CloudWatch log group.
+- Raw Kinesis records no longer inherit CloudWatch metadata from an earlier
+  record in the same batch.
+- The Coralogix Rust SDK upgrade fixes REST batch size calculations and
+  supports an integration type on each REST Singles entry.
+
 ### 🔐 Security 🔐
 
 - Update Protofetch to 0.1.23 to remove the optional `rsa` and `crypto-bigint`

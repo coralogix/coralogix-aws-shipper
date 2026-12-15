@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 
 use crate::logs::config::Config;
+use crate::logs::coralogix::LogWithMeta;
 use aws_config::SdkConfig;
 use starlark::collections::SmallMap;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
@@ -214,6 +215,37 @@ pub async fn transform_logs(
     );
 
     Ok(transformed)
+}
+
+/// Apply the pre-metadata script once per batch, preserving the source
+/// context for each output even when a script drops or expands an event.
+pub(super) async fn transform_logs_with_meta(
+    logs: Vec<LogWithMeta>,
+    config: &Config,
+    aws_config: &SdkConfig,
+) -> Result<Vec<LogWithMeta>, TransformError> {
+    if logs.is_empty()
+        || config.starlark_transform_after_metadata
+        || config.starlark_script.is_none()
+    {
+        return Ok(logs);
+    }
+    let Some(transformer) = resolve_cached_transformer(config, aws_config).await else {
+        return Ok(logs);
+    };
+    let (messages, contexts): (Vec<_>, Vec<_>) = logs
+        .into_iter()
+        .map(|entry| (entry.log, entry.mctx))
+        .unzip();
+    let groups = transformer.transform_batch_grouped(&messages)?;
+    let mut outputs = Vec::with_capacity(groups.len());
+    for (group, mctx) in groups.into_iter().zip(contexts) {
+        outputs.extend(group.into_iter().map(|log| LogWithMeta {
+            log,
+            mctx: mctx.clone(),
+        }));
+    }
+    Ok(outputs)
 }
 
 /// Like `transform_logs` but preserves per-input attribution as typed JSON

@@ -1,18 +1,18 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cx_sdk_rest_logs::{
     auth::{ApiKey, AuthData},
     config::{BackoffConfig, LogExporterConfig},
     model::{LogSinglesEntry, LogSinglesRequest, Severity},
-    LogExporterObj, RestLogExporter,
+    LogExporterExt, RestLogExporter,
 };
 
 use super::{LogExportError, LogExporter};
 use crate::logs::model::{LogSeverity, ProcessedLog};
 
 pub struct CoralogixRestExporter {
-    exporter: Arc<dyn LogExporterObj + Send + Sync>,
+    exporter: RestLogExporter,
     auth_data: AuthData,
 }
 
@@ -43,7 +43,7 @@ impl CoralogixRestExporter {
             .map_err(|error| LogExportError::RestInitialization(Box::new(error)))?;
 
         Ok(Self {
-            exporter: Arc::new(exporter),
+            exporter,
             auth_data: AuthData::from(&api_key),
         })
     }
@@ -69,6 +69,7 @@ impl LogExporter for CoralogixRestExporter {
                 .map(|log| LogSinglesEntry {
                     application_name: log.application_name,
                     subsystem_name: log.subsystem_name,
+                    cx_source_integration_type: log.source_integration_type.map(str::to_owned),
                     computer_name: None,
                     severity: rest_severity(log.severity),
                     body: log.body,
@@ -81,7 +82,7 @@ impl LogExporter for CoralogixRestExporter {
                 .collect(),
         };
         self.exporter
-            .export_singles_jsons(request, &self.auth_data)
+            .export_singles(request, &self.auth_data)
             .await?;
         Ok(())
     }
@@ -92,6 +93,42 @@ mod tests {
     use std::error::Error as _;
 
     use super::*;
+
+    #[tokio::test]
+    async fn mixed_singles_use_per_log_fields_without_routing_headers() {
+        use serde_json::{json, Value};
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/logs/v1/singles"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let exporter = CoralogixRestExporter::new(server.uri(), ApiKey::from("test"), 1).unwrap();
+        let plain = ProcessedLog {
+            application_name: "app".into(),
+            subsystem_name: "sub".into(),
+            source_integration_type: None,
+            body: json!({"level": "info"}),
+            timestamp: time::OffsetDateTime::UNIX_EPOCH,
+            severity: LogSeverity::Info,
+        };
+        let mut db = plain.clone();
+        db.source_integration_type = Some("db-logs");
+        exporter.export(vec![db, plain]).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let request = &requests[0];
+        assert!(!request.headers.contains_key("cx-source-integration-type"));
+        assert!(!request.headers.contains_key("cx-entity-type"));
+        let entries: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(request.body.as_slice())).unwrap();
+        let expected = json!({"applicationName":"app","subsystemName":"sub","computerName":null,
+            "severity":3,"text":{"level":"info"},"hiResTimestamp":"0","className":null,
+            "methodName":null,"threadId":null,"category":null});
+        let mut tagged = expected.clone();
+        tagged["cxSourceIntegrationType"] = json!("db-logs");
+        assert_eq!(entries, json!([tagged, expected]));
+    }
 
     #[test]
     fn initialization_error_preserves_sdk_source() {

@@ -15,7 +15,7 @@ use std::iter::IntoIterator;
 use std::time::Instant;
 use std::vec::Vec;
 use time::OffsetDateTime;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
 // Add these static regex patterns at the top of the file with the other statics
 static JSON_EVALUATION_REGEX: Lazy<Regex> = Lazy::new(|| {
@@ -24,7 +24,7 @@ static JSON_EVALUATION_REGEX: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// A log string paired with an isolated per-record metadata context snapshot.
-/// Used by Kinesis and SQS text batching so that each log carries the metadata
+/// Used by CloudWatch, Kinesis and SQS text batching so each log carries the metadata
 /// of the specific record that produced it (e.g. `kinesis.event.source_arn`,
 /// `sqs.event.id`), enabling correct resolution of dynamic `APP_NAME`/`SUB_NAME`
 /// templates and `add_metadata` enrichment even when records are batched together.
@@ -537,6 +537,8 @@ struct JsonMessage {
     cw_log_stream: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "cw.owner")]
     cw_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "cw.region")]
+    cw_region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "kinesis.event.id")]
     kinesis_event_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "kinesis.event.name")]
@@ -588,6 +590,7 @@ impl From<&process::MetadataContext> for JsonMessage {
             cw_log_group: mctx.get("cw.log.group"),
             cw_log_stream: mctx.get("cw.log.stream"),
             cw_owner: mctx.get("cw.owner"),
+            cw_region: mctx.get("cw.region"),
             kinesis_event_id: mctx.get("kinesis.event.id"),
             kinesis_event_name: mctx.get("kinesis.event.name"),
             kinesis_event_source: mctx.get("kinesis.event.source"),
@@ -621,6 +624,7 @@ impl JsonMessage {
             cw_log_group: None,
             cw_log_stream: None,
             cw_owner: None,
+            cw_region: None,
             kinesis_event_id: None,
             kinesis_event_name: None,
             kinesis_event_source: None,
@@ -640,10 +644,10 @@ impl JsonMessage {
         }
     }
 
-    fn with_selected_metadata(
+    fn with_selected_metadata<'a>(
         mut self,
         mctx: &process::MetadataContext,
-        selected_metadata_keys: Vec<&str>,
+        selected_metadata_keys: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         for key in selected_metadata_keys {
             match key {
@@ -652,6 +656,7 @@ impl JsonMessage {
                 "cw.log.group" => self.cw_log_group = mctx.get("cw.log.group"),
                 "cw.log.stream" => self.cw_log_stream = mctx.get("cw.log.stream"),
                 "cw.owner" => self.cw_owner = mctx.get("cw.owner"),
+                "cw.region" => self.cw_region = mctx.get("cw.region"),
                 "kinesis.event.id" => self.kinesis_event_id = mctx.get("kinesis.event.id"),
                 "kinesis.event.name" => self.kinesis_event_name = mctx.get("kinesis.event.name"),
                 "kinesis.event.source" => {
@@ -676,12 +681,47 @@ impl JsonMessage {
         self
     }
 
+    fn into_body(mut self, wrap: bool, tags: Option<Value>, automatic: bool) -> Value {
+        let mut body = if wrap {
+            serde_json::to_value(&self).unwrap_or(self.message)
+        } else {
+            let has_defaults = self.has_metadata();
+            if !has_defaults && tags.is_none() {
+                return self.message;
+            }
+            let mut fields = match self.message.take() {
+                Value::Object(fields) => fields,
+                text @ Value::String(_) => serde_json::Map::from_iter([("text".into(), text)]),
+                other => serde_json::Map::from_iter([("message".into(), other)]),
+            };
+            if has_defaults {
+                // Reuse AddMetadata's serialized names without its message envelope.
+                if let Ok(Value::Object(mut defaults)) = serde_json::to_value(self) {
+                    defaults.remove("message");
+                    for (key, value) in defaults {
+                        fields.entry(key).or_insert(value);
+                    }
+                }
+            }
+            Value::Object(fields)
+        };
+        if let (Some(tags), Value::Object(fields)) = (tags, &mut body) {
+            if automatic {
+                fields.entry("cw.tags").or_insert(tags);
+            } else {
+                fields.insert("cw.tags".into(), tags);
+            }
+        }
+        body
+    }
+
     fn has_metadata(&self) -> bool {
         self.s3_key.is_some()
             || self.s3_bucket.is_some()
             || self.cw_log_group.is_some()
             || self.cw_log_stream.is_some()
             || self.cw_owner.is_some()
+            || self.cw_region.is_some()
             || self.kinesis_event_id.is_some()
             || self.kinesis_event_name.is_some()
             || self.kinesis_event_source.is_some()
@@ -796,9 +836,6 @@ fn convert_to_processed_log(
     } else {
         get_severity_level(&log)
     };
-    // let stream_name = metadata_instance.stream_name.clone();
-    // let topic_name = metadata_instance.topic_name.clone();
-    // let loggroup_name = metadata_instance.log_group.clone();
     tracing::debug!("Severity: {:?}", severity);
 
     let msg = match serde_json::from_str(&log) {
@@ -806,67 +843,22 @@ fn convert_to_processed_log(
         Err(_) => Value::String(log),
     };
 
-    let add_metadata: Vec<&str> = config.add_metadata.split(',').map(|s| s.trim()).collect();
-    tracing::debug!("add_metadata: {:?}", add_metadata);
-    let mut message = JsonMessage::new(msg).with_selected_metadata(mctx, add_metadata);
-
-    let metadata = crate::custom_metadata::custom_metadata_from_env();
-    if !metadata.is_empty() {
-        debug!("Custom metadata: {:?}", metadata);
-        message.custom_metadata = metadata;
+    let rule = mctx.rule();
+    let selected = config.add_metadata.split(',').map(str::trim);
+    let mut message = JsonMessage::new(msg).with_selected_metadata(mctx, selected);
+    message.custom_metadata = crate::custom_metadata::custom_metadata_from_env();
+    // Only customer-selected fields create the existing metadata envelope.
+    let wrap = message.has_metadata();
+    if let Some(rule) = rule {
+        message = message.with_selected_metadata(mctx, rule.metadata.iter().copied());
     }
-    debug!("Message metadata: {:?}", message.custom_metadata);
-
-    // Get tags if they exist
-    let tags_value = mctx
+    let tags = mctx
         .get("cw.tags")
-        .and_then(|tags_json| serde_json::from_str::<Value>(&tags_json).ok());
-
-    // Build the body with tags at root level
-    let body = if message.has_metadata() {
-        // If there's metadata, use the JsonMessage structure
-        let mut body_value = serde_json::to_value(&message).unwrap_or(message.message);
-
-        // If tags exist, merge them at root level
-        if let Some(tags) = tags_value {
-            if let Value::Object(ref mut body_map) = body_value {
-                body_map.insert("cw.tags".to_string(), tags);
-            }
-        }
-        body_value
-    } else {
-        // No metadata - check if we need to wrap message or add tags
-        // Strings are wrapped with "text" key, non-object JSON values (arrays/numbers/bools/null) are wrapped with "message" key
-        match (message.message, tags_value) {
-            (Value::String(text), Some(tags)) => {
-                // String message with tags - wrap in object with "text" key and add tags at root
-                let mut obj = serde_json::Map::new();
-                obj.insert("text".to_string(), Value::String(text));
-                obj.insert("cw.tags".to_string(), tags);
-                Value::Object(obj)
-            }
-            (msg, Some(tags)) => {
-                // JSON message with tags - merge tags into the object at root level
-                if let Value::Object(mut obj) = msg {
-                    // Message is already an object - merge tags directly
-                    obj.insert("cw.tags".to_string(), tags);
-                    Value::Object(obj)
-                } else {
-                    // Message is array/number/bool/null - wrap in object with "message" key
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("message".to_string(), msg);
-                    obj.insert("cw.tags".to_string(), tags);
-                    Value::Object(obj)
-                }
-            }
-            (msg, None) => {
-                // No tags - return message as-is (backward compatibility)
-                msg
-            }
-        }
-    };
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let body = message.into_body(wrap, tags, rule.is_some());
 
     ProcessedLog {
+        source_integration_type: rule.and_then(|r| r.source_integration_type),
         application_name,
         subsystem_name,
         severity,
@@ -1419,6 +1411,7 @@ def transform(event):
         config.starlark_transform_after_metadata = true;
         let body = "x".repeat(600 * 1024);
         let log = |body| ProcessedLog {
+            source_integration_type: None,
             application_name: "app".to_string(),
             subsystem_name: "sub".to_string(),
             body: Value::String(body),

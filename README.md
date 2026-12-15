@@ -180,8 +180,8 @@ Collector route sends these headers — the direct Coralogix routes keep their
 own credentials and ignore `OtlpHeaders`. Transaction Search spans use the
 same `OTLPEndpoint` route and send the same `OtlpHeaders`.
 
-OTLP requests group records with the same application and subsystem into one
-resource while keeping multiple resources in shared, size-limited requests.
+OTLP groups records by application, subsystem, and source integration type.
+Multiple resources can share one size-limited request.
 Structured JSON bodies retain nested arrays and objects. Because OTLP
 `AnyValue` has no null variant, JSON `null` maps to the OTLP string `"null"`.
 The configured Collector can perform additional gateway enrichment before
@@ -341,7 +341,7 @@ These parameters are optional and allow you to receive notification emails, excl
 | BlockingPattern   | Enter a regular expression to identify lines excluded from being sent to Coralogix. For example, use `MainActivity.java:\d{3}` to match log lines with `MainActivity` followed by exactly three digits.    |               |                    |
 | LogStreamFilter   | Regular expression to filter CloudWatch log events by log stream name. Only events from matching streams are shipped to Coralogix. Example: `^develop/` to ship only develop branch logs from Amplify. |               |                    |
 | SamplingRate      | Send messages at a specific rate, such as 1 out of every N logs. For example, if your value is 10, a message will be sent for every 10th log.                                                              | 1             | :heavy_check_mark: |
-| AddMetadata       | Add AWS event metadata to the log message. Comma-separated values are expected. Options for S3 are `bucket_name`,`key_name`. For CloudWatch, use `stream_name`, `loggroup_name` . For Kafka/MSK, use `topic_name` |               |                    |
+| AddMetadata       | Add AWS event metadata to the log message. Comma-separated values are expected. Options for S3 are `bucket_name`,`key_name`. For CloudWatch, use `cw.log.group`, `cw.log.stream`, `cw.owner`, or `cw.region`. For Kafka/MSK, use `topic_name` |               |                    |
 | CustomMetadata    | Add custom metadata to the log message. Comma-separated values are expected. Options are key1=value1,key2=value2                                                                                                |               |                    |
 
 #### Log Stream Filtering Example
@@ -388,7 +388,7 @@ Use the following options if you need to configure a private link with Coralogix
 
 ### Metadata
 
-The metadata features decribed below are only available in `coralogix-aws-shipper v1.1.0` and later.
+The metadata features described below are only available in `coralogix-aws-shipper v1.1.0` and later.
 
 The `AddMetadata` parameter allows you to add metadata to the log message. The metadata is added to the log message as a JSON object. The metadata is specific to the integration type. For example, for S3, the metadata is `s3.object.key` and `s3.bucket`. For CloudWatch, the metadata is `cw.log.group` and `cw.log.stream`. See table below for full list.
 
@@ -398,7 +398,8 @@ The `AddMetadata` parameter allows you to add metadata to the log message. The m
 | S3               | s3.object.key            | The key/path of the S3 object         |
 | CloudWatch       | cw.log.group             | The name of the CloudWatch log group  |
 | CloudWatch       | cw.log.stream            | The name of the CloudWatch log stream |
-| Cloudwatch       | cw.owner                 | The owner of the log group            |
+| CloudWatch       | cw.owner                 | The AWS account ID that owns the log group |
+| CloudWatch       | cw.region                | The region of the log source, or the Lambda region when the source region is unavailable |
 | Kafka            | kafka.topic              | The name of the Kafka topic           |
 | MSK              | kafka.topic              | The name of the Kafka topic           |
 | Kinesis          | kinesis.event.id         | The Kinesis event ID                  |
@@ -410,9 +411,29 @@ The `AddMetadata` parameter allows you to add metadata to the log message. The m
 | Ecr              | ecr.scan.id              | The ECR scan ID                       |
 | Ecr              | ecr.scan.source          | The ECR scan source                   |
 
-> [!NOTE]
-> Metadata is not added by default. You must specify the metadata keys you want in the `AddMetadata` parameter. For example, if you want to add the bucket name and key name to the log message, set the `AddMetadata` parameter to `s3.object.key,s3.bucket`.
-> Some metadata keys will overlap as some integrations share the same metadata. For example, both Kafka and MSK have the same metadata key `kafka.topic` or both Kinesis and CloudWatch metadata will be included when a CloudWatch log stream is ingested from a Kinesis stream.
+Except for the automatic RDS and Aurora fields described below, select the fields you need with `AddMetadata`. For example, use `s3.object.key,s3.bucket` for S3. A CloudWatch subscription delivered through Kinesis can include fields from both sources.
+
+#### Automatic metadata for RDS and Aurora (Database Monitoring)
+
+For CloudWatch log groups starting with `/aws/rds/`, the shipper automatically adds `cw.log.group`, `cw.log.stream`, and `cw.owner`. It also adds `cw.region` when available. This also applies to subscriptions delivered through Kinesis.
+
+The shipper tags each matching log as `db-logs`. REST Singles sets the `cxSourceIntegrationType` field on each entry. OTLP sets the `cx.source.integration.type` resource attribute.
+
+> [!WARNING]
+> **Upgrading can change the structure of RDS and Aurora logs.** Enrichment is on by default even when `AddMetadata` is empty. A parser that previously read plain text directly from the log body now needs to read the `text` field. Before upgrading, test parsing rules and post-metadata Starlark scripts that depend on the previous structure.
+
+| Log body | Before upgrading | After upgrading |
+| --- | --- | --- |
+| JSON object | Fields at the root | The same fields plus metadata at the root |
+| Plain text or JSON string | The string itself | The string under `text`, with metadata at the root |
+| Other JSON (array, number, boolean, `null`) | The value itself | The value under `message`, with metadata at the root |
+| Any log already wrapped by `AddMetadata` or `CustomMetadata` | The original log under `message`, with metadata at the root | The same structure, with the automatic fields added at the root |
+
+If the log already contains a root field with the same name as an automatic field, the shipper keeps the log's value. A field you also request through `AddMetadata` appears only once. `AddMetadata` still accepts the legacy aliases `loggroup_name` and `stream_name`.
+
+For `cw.region`, the shipper reads `@aws.region` from each CloudWatch log event's `extractedFields` and falls back to the Lambda function's `AWS_REGION`. If neither is available, it omits `cw.region`.
+
+In centralized cross-region delivery, the Lambda region can differ from the source region. Enable [system field emission](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutSubscriptionFilter.html#CWL-PutSubscriptionFilter-request-emitSystemFields) for `@aws.region` on the subscription.
 
 #### Dynamic subsystem or application name
 
@@ -568,7 +589,7 @@ The `StarlarkTransformAfterMetadata` parameter controls the transformation stage
 
 The default is backward compatible with existing deployments and scripts.
 
-When `StarlarkTransformAfterMetadata` is `true`, the script receives the body that would otherwise be exported. It contains only metadata configured for output through `AddMetadata`, `CustomMetadata`, or enabled CloudWatch log group tags. Internal metadata that was not selected is not exposed.
+When `StarlarkTransformAfterMetadata` is `true`, the script receives the body that would otherwise be exported. It includes the automatic RDS and Aurora fields, plus any metadata configured through `AddMetadata`, `CustomMetadata`, or enabled CloudWatch log group tags. Internal metadata that was not selected is not exposed.
 
 When metadata is attached through `AddMetadata` or `CustomMetadata`, the existing output envelope places the original log under `event["message"]` and metadata at the root:
 

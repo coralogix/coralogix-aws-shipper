@@ -1,3 +1,4 @@
+use super::enrichment::{resolve, EnrichmentRule, ENRICHMENT_RULES};
 use aws_lambda_events::cloudwatch_logs::AwsLogs;
 use aws_lambda_events::cloudwatch_logs::LogData;
 use aws_lambda_events::ecr_scan::EcrScanEvent;
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use crate::logs::config::{Config, IntegrationType};
-use crate::logs::coralogix;
+use crate::logs::coralogix::{self, LogWithMeta};
 use crate::logs::ecr;
 use crate::logs::exporter::DynLogExporter;
 use crate::logs::transform;
@@ -44,25 +45,49 @@ static METADATA_EVALUATION_DEFAULT: Lazy<Regex> = Lazy::new(|| {
 });
 
 #[derive(Default, Clone)]
+struct Metadata {
+    fields: HashMap<String, Option<String>>,
+    rule: Option<&'static EnrichmentRule>,
+}
+
+#[derive(Default, Clone)]
 pub struct MetadataContext {
-    inner: Arc<RwLock<HashMap<String, Option<String>>>>,
+    inner: Arc<RwLock<Metadata>>,
 }
 
 impl MetadataContext {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self::default()
+    }
+
+    pub(super) fn rule(&self) -> Option<&'static EnrichmentRule> {
+        self.inner.read().unwrap().rule
+    }
+
+    fn set_cloudwatch(&self, event: &LogData) {
+        let region = env::var("AWS_REGION").ok().filter(|s| !s.trim().is_empty());
+        let mut inner = self.inner.write().unwrap();
+        inner.rule = resolve(&event.log_group, ENRICHMENT_RULES);
+        inner
+            .fields
+            .insert("cw.log.group".into(), Some(event.log_group.clone()));
+        inner
+            .fields
+            .insert("cw.log.stream".into(), Some(event.log_stream.clone()));
+        inner
+            .fields
+            .insert("cw.owner".into(), Some(event.owner.clone()));
+        inner.fields.insert("cw.region".into(), region);
     }
 
     pub fn insert(&self, key: String, value: Option<String>) {
         let mut inner = self.inner.write().unwrap();
-        inner.insert(key, value);
+        inner.fields.insert(key, value);
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
         let inner = self.inner.read().unwrap();
-        inner.get(key).cloned()?
+        inner.fields.get(key).cloned()?
     }
 
     /// Creates an independent snapshot of this context with the current key-value pairs.
@@ -486,14 +511,15 @@ pub async fn kinesis_logs(
     let mut all_logs_with_meta: Vec<coralogix::LogWithMeta> = Vec::new();
 
     for record in records {
-        // Populate per-record Kinesis metadata into the shared context.
-        mctx.insert("kinesis.event.id".to_string(), record.event_id.clone());
-        mctx.insert("kinesis.event.name".to_string(), record.event_name.clone());
-        mctx.insert(
+        // Start from invocation metadata so raw records never inherit CloudWatch metadata.
+        let record_mctx = mctx.snapshot();
+        record_mctx.insert("kinesis.event.id".to_string(), record.event_id.clone());
+        record_mctx.insert("kinesis.event.name".to_string(), record.event_name.clone());
+        record_mctx.insert(
             "kinesis.event.source".to_string(),
             record.event_source.clone(),
         );
-        mctx.insert(
+        record_mctx.insert(
             "kinesis.event.source_arn".to_string(),
             record.event_source_arn.clone(),
         );
@@ -522,11 +548,10 @@ pub async fn kinesis_logs(
         };
 
         // Try to parse as CloudWatch logs format, otherwise treat as raw log.
-        // process_cloudwatch_logs may insert additional metadata (cw.log.group, etc.) into mctx.
         let record_logs = match serde_json::from_str(&decoded_data) {
             Ok(cw_logs) => {
                 process_cloudwatch_logs(
-                    mctx,
+                    &record_mctx,
                     cw_logs,
                     config.sampling,
                     &config.blocking_pattern,
@@ -539,43 +564,16 @@ pub async fn kinesis_logs(
                 if decoded_data.is_empty() {
                     Vec::new()
                 } else {
-                    vec![decoded_data]
+                    vec![LogWithMeta {
+                        log: decoded_data,
+                        mctx: record_mctx,
+                    }]
                 }
             }
         };
 
-        if record_logs.is_empty() {
-            continue;
-        }
-
-        // Snapshot mctx AFTER all per-record metadata has been written (including any CW metadata
-        // set by process_cloudwatch_logs above). Each log from this record gets this snapshot so
-        // dynamic APP_NAME/SUB_NAME templates and add_metadata enrichment resolve correctly.
-        let record_snapshot = mctx.snapshot();
-
-        // The default transform runs per-record so expanded logs inherit this
-        // record's context. Post-metadata mode defers transformation until the
-        // metadata-aware conversion step.
-        let transformed_logs: Vec<String> = if config.starlark_transform_after_metadata {
-            record_logs
-        } else {
-            match transform::transform_logs(record_logs, config, aws_config).await {
-                Ok(logs) => logs,
-                Err(e) => {
-                    tracing::error!("Log transformation failed for Kinesis record: {}", e);
-                    return Err(Error::from(e.to_string().as_str()));
-                }
-            }
-        };
-
-        for log in transformed_logs {
-            if !log.trim().is_empty() {
-                all_logs_with_meta.push(coralogix::LogWithMeta {
-                    log,
-                    mctx: record_snapshot.snapshot(),
-                });
-            }
-        }
+        all_logs_with_meta
+            .extend(transform::transform_logs_with_meta(record_logs, config, aws_config).await?);
     }
 
     info!(
@@ -762,7 +760,7 @@ pub async fn cloudwatch_logs(
         }
     }
 
-    let logs = match config.integration_type {
+    let mut logs = match config.integration_type {
         IntegrationType::CloudWatch => {
             process_cloudwatch_logs(
                 mctx,
@@ -782,12 +780,14 @@ pub async fn cloudwatch_logs(
         }
     };
 
-    coralogix::process_batches(
+    // Direct subscriptions skip blank inputs before running a script.
+    logs.retain(|entry| !entry.log.trim().is_empty());
+    let logs = transform::transform_logs_with_meta(logs, config, aws_config).await?;
+    coralogix::process_batches_with_meta(
         logs,
         &defined_app_name,
         &defined_sub_name,
         config,
-        mctx,
         coralogix_exporter,
         aws_config,
     )
@@ -870,7 +870,7 @@ async fn process_cloudwatch_logs(
     sampling: usize,
     blocking_pattern: &str,
     log_stream_filter: Option<&Regex>,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<LogWithMeta>, Error> {
     // Check log stream filter FIRST - avoid writing metadata for filtered streams
     if let Some(re) = log_stream_filter {
         if !re.is_match(&cw_event.log_stream)? {
@@ -883,28 +883,50 @@ async fn process_cloudwatch_logs(
     }
 
     // Add CW metadata only after we know we'll export
-    metadata.insert("cw.log.group".to_string(), Some(cw_event.log_group.clone()));
-    metadata.insert(
-        "cw.log.stream".to_string(),
-        Some(cw_event.log_stream.clone()),
-    );
-    metadata.insert("cw.owner".to_string(), Some(cw_event.owner.clone()));
+    metadata.set_cloudwatch(&cw_event);
 
-    let log_entries: Vec<String> = cw_event
-        .log_events
+    // Filter and sample whole events so identical messages retain their own region.
+    info!("Received {} CloudWatch logs", cw_event.log_events.len());
+    let events = block_by(
+        Regex::new(blocking_pattern)?,
+        cw_event.log_events,
+        blocking_pattern,
+        |entry| &entry.message,
+    )?;
+
+    // Share a snapshot per source region within this envelope. Entries without
+    // a usable system field keep the Lambda region from the base context.
+    let mut regions = HashMap::new();
+    Ok(events
         .into_iter()
-        .map(|entry| entry.message)
-        .collect();
-    info!("Received {} CloudWatch logs", log_entries.len());
-    debug!("Cloudwatch Logs: {:?}", log_entries);
-    //Ok(sample(sampling, log_entries))
-    let re_block: Regex = Regex::new(blocking_pattern)?;
-    info!("Blocking Pattern: {:?}", blocking_pattern);
-    Ok(sample(
-        sampling,
-        block(re_block, log_entries, blocking_pattern)?,
-    ))
+        .step_by(sampling)
+        .map(|entry| {
+            let region = entry
+                .other
+                .get("extractedFields")
+                .and_then(|fields| fields.get("@aws.region"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let mctx = match region {
+                Some(region) => regions
+                    .entry(region.to_owned())
+                    .or_insert_with(|| {
+                        let context = metadata.snapshot();
+                        context.insert("cw.region".into(), Some(region.to_owned()));
+                        context
+                    })
+                    .clone(),
+                None => metadata.clone(),
+            };
+            LogWithMeta {
+                log: entry.message,
+                mctx,
+            }
+        })
+        .collect())
 }
+
 async fn process_vpcflows(
     raw_data: Vec<u8>,
     sampling: usize,
@@ -1194,17 +1216,27 @@ fn split(re: Regex, string: &str) -> Result<Vec<&str>, Error> {
 }
 
 fn block(re_block: Regex, v: Vec<String>, b: &str) -> Result<Vec<String>, Error> {
-    if b.is_empty() {
-        return Ok(v);
+    block_by(re_block, v, b, String::as_str)
+}
+
+fn block_by<T>(
+    re_block: Regex,
+    entries: Vec<T>,
+    pattern: &str,
+    message: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, Error> {
+    if pattern.is_empty() {
+        return Ok(entries);
     }
-    let mut logs: Vec<String> = Vec::new();
-    for l in v {
-        if re_block.is_match(&l)? {
+    let mut logs = Vec::new();
+    for entry in entries {
+        let text = message(&entry);
+        if re_block.is_match(text)? {
             tracing::warn!("Blocking pattern matched");
-            tracing::debug!("Log Matched: {}", l)
+            tracing::debug!("Log Matched: {}", text)
         } else {
-            tracing::debug!("Log Not Matched: {}", l);
-            logs.push(l);
+            tracing::debug!("Log Not Matched: {}", text);
+            logs.push(entry);
         }
     }
     Ok(logs)
@@ -1264,8 +1296,8 @@ mod test {
             2,
             "logs should pass through when stream matches"
         );
-        assert_eq!(result[0], "log line 1");
-        assert_eq!(result[1], "log line 2");
+        assert_eq!(result[0].log, "log line 1");
+        assert_eq!(result[1].log, "log line 2");
     }
 
     #[tokio::test]
