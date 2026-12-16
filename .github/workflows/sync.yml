@@ -225,7 +225,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           TITLE: ${{ needs.get-template.outputs.last_commit }}
           VERSION: ${{ needs.get-template.outputs.version }}
-          # The webhook posts to #eco-system-internal (C04HJ7320LU); its channel is set when it is created.
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           SLACK_MENTION: ${{ vars.SLACK_MENTION || '@team-eco-system' }}
         run: |
