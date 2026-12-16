@@ -226,7 +226,7 @@ jobs:
           TITLE: ${{ needs.get-template.outputs.last_commit }}
           VERSION: ${{ needs.get-template.outputs.version }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          SLACK_MENTION: ${{ vars.SLACK_MENTION || '@team-ido' }}
+          SLACK_MENTION: ${{ vars.SLACK_MENTION || '@team-eco-system' }}
         run: |
           set -euo pipefail
           branch="bot/sync-aws-shipper-$VERSION"
