@@ -122,7 +122,7 @@ Use the tables below as a guide to configure your deployment. The configuration 
 
 Metrics delivery, REST log delivery, and direct Coralogix OTLP log delivery
 require an existing Coralogix
-[Send-Your-Data API key](https://coralogix.com/docs/send-your-data-management-api/)
+[Send-Your-Data API key](https://coralogix.com/docs/send-your-data-api-key/)
 and the appropriate [region](https://coralogix.com/docs/coralogix-domain/).
 Collector OTLP log delivery does not use Coralogix authentication: leave
 `ApiKey` empty and provide `OTLPEndpoint`.
