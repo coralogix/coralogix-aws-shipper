@@ -13,6 +13,7 @@ use flate2::read::MultiGzDecoder;
 use itertools::Itertools;
 use lambda_runtime::Error;
 use once_cell::sync::Lazy;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
@@ -1177,12 +1178,12 @@ fn parse_records(
     records
         .iter()
         .map(|record| {
-            let values: Vec<&str> = record.split(csv_delimiter).collect();
+            let values = split_csv_record(record, csv_delimiter);
             let mut parsed_log = serde_json::Map::new();
             debug!("DELIMITER: {:?}", csv_delimiter);
             for (index, field) in flow_header.iter().enumerate() {
                 // Use a default empty string if the value is missing
-                let value = values.get(index).unwrap_or(&"");
+                let value = values.get(index).map(|v| v.as_ref()).unwrap_or("");
 
                 let parsed_value = if let Ok(num) = value.parse::<i32>() {
                     serde_json::Value::Number(serde_json::Number::from(num))
@@ -1196,6 +1197,52 @@ fn parse_records(
             serde_json::to_string(&parsed_log).map_err(|e| e.to_string())
         })
         .collect()
+}
+
+/// Splits one CSV record, honouring RFC 4180 quotes: `"a,b"` stays one field and `""` is a literal quote.
+/// shortcut: a newline inside quotes still ends the record (records are split on `\n` first); use the `csv` crate if a source needs that.
+fn split_csv_record<'a>(record: &'a str, delimiter: &str) -> Vec<Cow<'a, str>> {
+    if delimiter.is_empty() || !record.contains('"') {
+        return record.split(delimiter).map(Cow::Borrowed).collect();
+    }
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut rest = record;
+    while let Some(c) = rest.chars().next() {
+        if in_quotes {
+            if rest.starts_with("\"\"") {
+                field.push('"');
+                rest = &rest[2..];
+                continue;
+            }
+            if c == '"' {
+                in_quotes = false;
+                rest = &rest[1..];
+                continue;
+            }
+        } else if rest.starts_with(delimiter) {
+            fields.push(Cow::Owned(std::mem::take(&mut field)));
+            rest = &rest[delimiter.len()..];
+            at_field_start = true;
+            continue;
+        } else if c == '"' && at_field_start {
+            in_quotes = true;
+            at_field_start = false;
+            rest = &rest[1..];
+            continue;
+        }
+        field.push(c);
+        at_field_start = false;
+        rest = &rest[c.len_utf8()..];
+    }
+    // Unclosed quote: malformed line, keep the previous plain split.
+    if in_quotes {
+        return record.split(delimiter).map(Cow::Borrowed).collect();
+    }
+    fields.push(Cow::Owned(field));
+    fields
 }
 
 fn split(re: Regex, string: &str) -> Result<Vec<&str>, Error> {
@@ -1252,7 +1299,7 @@ mod test {
     use fancy_regex::Regex;
     use itertools::Itertools;
 
-    use crate::logs::process::{block, sample, split};
+    use crate::logs::process::{block, parse_records, sample, split, split_csv_record};
 
     fn make_log_data(log_stream: &str, messages: Vec<&str>) -> LogData {
         let log_events: Vec<serde_json::Value> = messages
@@ -1486,5 +1533,62 @@ at android.app.ActivityThread$H.handleMessage(ActivityThread.java:1210)"#
         assert!(result
             .unwrap_err()
             .contains("metadata key 'nonexistent.key' not found"));
+    }
+
+    #[test]
+    fn test_split_csv_record_quoted_fields() {
+        let row = r#"a,"Amazon Web Services, Inc.","{""product_name"":""Claude"",""region"":""us-east-1""}",,"""x""",z"#;
+        assert_eq!(
+            split_csv_record(row, ","),
+            vec![
+                "a",
+                "Amazon Web Services, Inc.",
+                r#"{"product_name":"Claude","region":"us-east-1"}"#,
+                "",
+                r#""x""#,
+                "z",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_split_csv_record_unquoted_matches_plain_split() {
+        for (row, delimiter) in [
+            ("a,b,,c", ","),
+            ("a b c", " "),
+            ("a\tb", "\t"),
+            ("", ","),
+            ("a,b", ""),
+        ] {
+            assert_eq!(
+                split_csv_record(row, delimiter),
+                row.split(delimiter).collect_vec()
+            );
+        }
+        assert_eq!(
+            split_csv_record("x\t\"a\tb\"\ty", "\t"),
+            vec!["x", "a\tb", "y"]
+        );
+        assert_eq!(split_csv_record(r#"ab"c,d"#, ","), vec![r#"ab"c"#, "d"]);
+        assert_eq!(
+            split_csv_record(r#"a,"5 inch,b,c"#, ","),
+            vec!["a", r#""5 inch"#, "b", "c"]
+        );
+    }
+
+    #[test]
+    fn test_parse_records_keeps_columns_aligned() {
+        let header = ["bill_invoicing_entity", "product", "line_item_product_code"];
+        let records = [r#""Amazon Web Services, Inc.","{""a"":""1"",""b"":""2""}",AmazonBedrock"#];
+        let parsed: serde_json::Value =
+            serde_json::from_str(&parse_records(&header, &records, ",").unwrap()[0]).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "bill_invoicing_entity": "Amazon Web Services, Inc.",
+                "product": r#"{"a":"1","b":"2"}"#,
+                "line_item_product_code": "AmazonBedrock",
+            })
+        );
     }
 }

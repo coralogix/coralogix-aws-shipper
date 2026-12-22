@@ -1,3 +1,4 @@
-timestamp,id,severity,message
-2019-01-01 00:00:00,1,INFO,This is an info message
-2019-01-01 00:00:01,2,INFO,This is another info message
+timestamp,id,severity,message,region
+2019-01-01 00:00:00,1,INFO,This is an info message,us-east-1
+2019-01-01 00:00:01,2,INFO,This is another info message,us-east-1
+2019-01-01 00:00:02,3,"WARN, throttled","{""model"":""claude"",""tags"":""a,b""}",eu-west-1

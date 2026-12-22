@@ -621,9 +621,10 @@ async fn run_csv_s3_event() {
 
     let singles = exporter.take_singles();
     assert_eq!(singles.len(), 1);
-    assert_eq!(singles[0].entries.len(), 2);
-    let log_lines = ["{\"id\":1,\"message\":\"This is an info message\",\"severity\":\"INFO\",\"timestamp\":\"2019-01-01 00:00:00\"}",
-        "{\"id\":2,\"message\":\"This is another info message\",\"severity\":\"INFO\",\"timestamp\":\"2019-01-01 00:00:01\"}"];
+    assert_eq!(singles[0].entries.len(), 3);
+    let log_lines = ["{\"id\":1,\"message\":\"This is an info message\",\"severity\":\"INFO\",\"timestamp\":\"2019-01-01 00:00:00\",\"region\":\"us-east-1\"}",
+        "{\"id\":2,\"message\":\"This is another info message\",\"severity\":\"INFO\",\"timestamp\":\"2019-01-01 00:00:01\",\"region\":\"us-east-1\"}",
+        r#"{"id":3,"message":"{\"model\":\"claude\",\"tags\":\"a,b\"}","severity":"WARN, throttled","timestamp":"2019-01-01 00:00:02","region":"eu-west-1"}"#];
 
     for (i, log_line) in log_lines.iter().enumerate() {
         let expected: Value = serde_json::from_str(log_line).unwrap();
@@ -3737,9 +3738,10 @@ async fn run_csv_s3_custom_headers_event() {
 
     let singles = exporter.take_singles();
     assert_eq!(singles.len(), 1);
-    assert_eq!(singles[0].entries.len(), 2);
-    let log_lines = ["{\"client\":1,\"text\":\"This is an info message\",\"sev\":\"INFO\",\"time\":\"2019-01-01 00:00:00\"}",
-        "{\"client\":2,\"text\":\"This is another info message\",\"sev\":\"INFO\",\"time\":\"2019-01-01 00:00:01\"}"];
+    assert_eq!(singles[0].entries.len(), 3);
+    let log_lines = ["{\"client\":1,\"text\":\"This is an info message\",\"sev\":\"INFO\",\"time\":\"2019-01-01 00:00:00\",\"zone\":\"us-east-1\"}",
+        "{\"client\":2,\"text\":\"This is another info message\",\"sev\":\"INFO\",\"time\":\"2019-01-01 00:00:01\",\"zone\":\"us-east-1\"}",
+        r#"{"client":3,"text":"{\"model\":\"claude\",\"tags\":\"a,b\"}","sev":"WARN, throttled","time":"2019-01-01 00:00:02","zone":"eu-west-1"}"#];
 
     for (i, log_line) in log_lines.iter().enumerate() {
         let expected: Value = serde_json::from_str(log_line).unwrap();
@@ -3768,7 +3770,7 @@ async fn test_csv_s3_custom_headers_event() {
             ("SAMPLING", Some("1")),
             ("AWS_REGION", Some("eu-central-1")),
             ("INTEGRATION_TYPE", Some("S3Csv")),
-            ("CUSTOM_CSV_HEADER", Some("time,client,sev,text")),
+            ("CUSTOM_CSV_HEADER", Some("time,client,sev,text,zone")),
             ("STARLARK_SCRIPT", None),
         ],
         run_csv_s3_custom_headers_event(),
@@ -3809,18 +3811,14 @@ async fn run_csv_s3_event_starlark() {
 
     let singles = exporter.take_singles();
     assert_eq!(singles.len(), 1);
-    assert_eq!(singles[0].entries.len(), 2);
-
-    for (i, _) in singles[0].entries.iter().enumerate() {
-        let actual: Value = serde_json::from_str(&singles[0].entries[i].body.to_string()).unwrap();
-        assert_eq!(actual.get("source").and_then(|v| v.as_str()), Some("csv"));
-        assert_eq!(
-            actual.get("transformed").and_then(|v| v.as_bool()),
-            Some(true)
-        );
-        assert!(actual.get("id").is_some());
-        assert!(actual.get("message").is_some());
-        assert!(actual.get("severity").is_some());
+    assert_eq!(singles[0].entries.len(), 3);
+    let expected = [
+        serde_json::json!({"id": 1, "message": "This is an info message", "severity": "INFO", "timestamp": "2019-01-01 00:00:00", "region": "us-east-1", "source": "csv", "transformed": true}),
+        serde_json::json!({"id": 2, "message": "This is another info message", "severity": "INFO", "timestamp": "2019-01-01 00:00:01", "region": "us-east-1", "source": "csv", "transformed": true}),
+        serde_json::json!({"id": 3, "message": r#"{"model":"claude","tags":"a,b"}"#, "severity": "WARN, throttled", "timestamp": "2019-01-01 00:00:02", "region": "eu-west-1", "source": "csv", "transformed": true}),
+    ];
+    for (entry, expected) in singles[0].entries.iter().zip(expected) {
+        assert_eq!(entry.body, expected);
     }
 
     assert!(

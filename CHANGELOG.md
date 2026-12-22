@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### 🧰 Bug fixes 🧰
+
+- **S3Csv keeps quoted fields together.** A comma inside a quoted value, such as
+  `"Amazon Web Services, Inc."` or a JSON column in a CUR 2.0 export, no longer
+  splits the value and moves the columns after it. Outer quotes are removed and
+  `""` becomes `"`. A quoted number (`"1"`) is now sent as a number. Lines with
+  no quotes, VPC flow logs and CloudFront logs do not change. Check parsing
+  rules that expect the quotes in values.
+
 ## v1.6.0 / 2026-12-15
 
 ### Logs
