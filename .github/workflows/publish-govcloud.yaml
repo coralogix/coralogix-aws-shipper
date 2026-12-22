@@ -333,7 +333,7 @@ jobs:
     timeout-minutes: 15
     continue-on-error: true
     # One bump at a time, so two runs never move the rolling branch together.
-    # ponytail: a manual rerun of an older version can replace a newer pending run.
+    # A manual rerun of an older version can replace a newer pending run.
     # Rerun the newer version if that happens; nothing is downgraded.
     concurrency:
       group: govcloud-terraform-bump
@@ -341,25 +341,26 @@ jobs:
     permissions:
       contents: read
     steps:
-      # This workflow's own revision, not the release commit: a rerun for a release made
-      # before the script existed must still find it. The release is read by commit below.
+      # Run the automation from this workflow's own revision, not the release commit.
+      # The current master template is fetched separately below, including on job reruns.
       - name: checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      # Promote only the version this run smoke-tested, and only when template-govcloud.yaml
-      # deploys it: GovCloud releases are opt-in, so the template may lag the publication.
+      # Promote only the version this run smoke-tested, and only when master's
+      # template-govcloud.yaml deploys it: GovCloud releases are opt-in, so the template may
+      # lag the publication. After opting in, start a new manual run on master for that version.
       - name: propose the GovCloud default
         id: bump
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          COMMIT: ${{ needs.verify.outputs.commit }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          target=$(git show "$COMMIT:template-govcloud.yaml" | sed -n '/^  Release:/,/Version:/s/^ *Version: *\([0-9.]*\)$/\1/p')
-          [ -n "$target" ] || { echo "::error::no Release Version in template-govcloud.yaml at $COMMIT"; exit 1; }
+          git fetch --no-tags origin refs/heads/master
+          target=$(git show FETCH_HEAD:template-govcloud.yaml | sed -n '/^  Release:/,/Version:/s/^ *Version: *\([0-9.]*\)$/\1/p')
+          [ -n "$target" ] || { echo "::error::no Release Version in template-govcloud.yaml"; exit 1; }
           if [ "$target" != "$VERSION" ]; then
             echo "template-govcloud.yaml deploys $target, this run tested $VERSION; nothing to promote."
             exit 0

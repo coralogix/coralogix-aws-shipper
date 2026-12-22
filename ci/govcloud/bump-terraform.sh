@@ -103,7 +103,9 @@ fi
 
 body="Moves the coralogix-aws-shipper module's GovCloud default from $current to $target, the release \`template-govcloud.yaml\` deploys. $target passed the GovCloud smoke tests.
 
-Opened by coralogix-aws-shipper's ci/govcloud/bump-terraform.sh. Later releases update this PR; merge it after review."
+Opened by coralogix-aws-shipper's ci/govcloud/bump-terraform.sh. Later releases update this PR; merge it after review.
+
+If this conflicts or the CHANGELOG version is taken, start a new manual Publish GovCloud run in coralogix-aws-shipper on master with version $target: it rebuilds this PR from current master."
 if [ -n "$pr" ]; then
   gh pr edit "$pr" -R "$repo" --title "$title" --body "$body" >/dev/null \
     || { echo "::error::$repo: pushed, but could not update PR #$pr" >&2; exit 1; }
