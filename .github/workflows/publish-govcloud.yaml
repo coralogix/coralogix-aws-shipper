@@ -322,3 +322,73 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
           ARCH: ${{ matrix.arch }}
         run: bash ci/govcloud/smoke.sh "$VERSION" us-gov-west-1 "$ARCH"
+
+  # Moves the Terraform module's GovCloud default (govcloud_default_version) to the release
+  # template-govcloud.yaml deploys, through one rolling PR in terraform-coralogix-aws. The
+  # GovCloud buckets are write-once, so the module pins a version and nothing else bumps it.
+  # continue-on-error: a bump problem never marks the GovCloud publication failed; Slack is told.
+  bump-terraform:
+    needs: [verify, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    # One bump at a time, so two runs never move the rolling branch together.
+    # A manual rerun of an older version can replace a newer pending run.
+    # Rerun the newer version if that happens; nothing is downgraded.
+    concurrency:
+      group: govcloud-terraform-bump
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      # Run the automation from this workflow's own revision, not the release commit.
+      # The current master template is fetched separately below, including on job reruns.
+      - name: checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Promote only the version this run smoke-tested, and only when master's
+      # template-govcloud.yaml deploys it: GovCloud releases are opt-in, so the template may
+      # lag the publication. After opting in, start a new manual run on master for that version.
+      - name: propose the GovCloud default
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin refs/heads/master
+          target=$(git show FETCH_HEAD:template-govcloud.yaml | sed -n '/^  Release:/,/Version:/s/^ *Version: *\([0-9.]*\)$/\1/p')
+          [ -n "$target" ] || { echo "::error::no Release Version in template-govcloud.yaml"; exit 1; }
+          if [ "$target" != "$VERSION" ]; then
+            echo "template-govcloud.yaml deploys $target, this run tested $VERSION; nothing to promote."
+            exit 0
+          fi
+          bash ci/govcloud/bump-terraform.sh "$target"
+
+      - name: announce
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_MENTION: ${{ vars.SLACK_MENTION || '@team-eco-system' }}
+          OUTCOME: ${{ steps.bump.outcome }}
+          PROMOTED: ${{ steps.bump.outputs.promoted }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          [ -n "${SLACK_WEBHOOK_URL:-}" ] || { echo "SLACK_WEBHOOK_URL not set; skipping"; exit 0; }
+          if [ "$OUTCOME" != success ]; then
+            text="$SLACK_MENTION :x: shipper GovCloud Terraform default bump failed: $RUN_URL"
+          elif [ "$PROMOTED" = true ]; then
+            url=$(gh pr list -R coralogix/terraform-coralogix-aws --head bump/aws-shipper-govcloud --state open --json url --jq '.[0].url // empty') || url=""
+            [ -n "$url" ] || { echo "no open bump PR; nothing to announce"; exit 0; }
+            # No version here: the PR may propose a newer one than this run's. Its title has it.
+            text="$SLACK_MENTION Terraform GovCloud default bump needs merge: $url"
+          else
+            echo "nothing promoted; nothing to announce"; exit 0
+          fi
+          jq -n --arg text "$text" '{text: $text, link_names: 1}' \
+            | curl -sf --max-time 10 -X POST -H 'Content-type: application/json' --data @- "$SLACK_WEBHOOK_URL" >/dev/null \
+            && echo "notified" || echo "slack notification failed; continuing"
